@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -281,8 +282,8 @@ func (s *ChannelService) syncChannelModels(ctx context.Context, channelID string
 // spec (alias = upstream id).
 func normalizeRemoteModel(m upstream.RemoteModel) (ChannelModelSpec, error) {
 	spec := ChannelModelSpec{
-		ID:              strings.TrimSpace(m.ID),
-		Kind:            strings.TrimSpace(m.Kind),
+		ID:              m.ID,
+		Kind:            m.Kind,
 		Qualities:       m.Qualities,
 		Duration:        m.Duration,
 		RefImages:       m.RefImages,
@@ -291,18 +292,72 @@ func normalizeRemoteModel(m upstream.RemoteModel) (ChannelModelSpec, error) {
 		RefVideoSeconds: m.RefVideoSeconds,
 		RefAudioSeconds: m.RefAudioSeconds,
 	}
-	if spec.ID == "" {
-		return spec, errors.New("模型 id 为空")
-	}
-	switch spec.Kind {
-	case "image", "video", "text":
-	default:
-		return spec, fmt.Errorf("未知类型 %q", spec.Kind)
+	if err := validateSpecBasics(&spec); err != nil {
+		return spec, err
 	}
 	if err := validateSpecDuration(spec.Kind, spec.Duration); err != nil {
 		return spec, err
 	}
 	return spec, nil
+}
+
+// validateSpecBasics normalizes + validates the non-duration spec fields —
+// the same checks vivid's normalizeUpstreamModel applies on import.
+func validateSpecBasics(spec *ChannelModelSpec) error {
+	spec.ID = strings.TrimSpace(spec.ID)
+	if spec.ID == "" || len(spec.ID) > 64 {
+		return errors.New("上游模型标识需为 1-64 字符")
+	}
+	spec.Kind = strings.ToLower(strings.TrimSpace(spec.Kind))
+	switch spec.Kind {
+	case "image", "video", "text":
+	default:
+		return fmt.Errorf("仅支持 image / video / text 模型（收到 %q）", spec.Kind)
+	}
+	qualities, err := normalizeQualities(spec.Qualities)
+	if err != nil {
+		return err
+	}
+	if len(qualities) == 0 {
+		return errors.New("模型没有清晰度档位")
+	}
+	spec.Qualities = qualities
+	for _, v := range []struct {
+		name string
+		n    int64
+	}{{"参考图", spec.RefImages}, {"参考视频", spec.RefVideos}, {"参考音频", spec.RefAudios}} {
+		if v.n < 0 || v.n > 99 {
+			return fmt.Errorf("%s上限需在 0-99 之间", v.name)
+		}
+	}
+	if spec.RefVideoSeconds < 0 {
+		spec.RefVideoSeconds = 0
+	}
+	if spec.RefAudioSeconds < 0 {
+		spec.RefAudioSeconds = 0
+	}
+	return nil
+}
+
+// normalizeQualities trims, rejects blanks/over-16-char labels, dedupes and
+// caps the tier list at 12 — order is the upstream's.
+func normalizeQualities(in []string) ([]string, error) {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, q := range in {
+		q = strings.TrimSpace(q)
+		if q == "" || len(q) > 16 {
+			return nil, errors.New("清晰度档位需为 1-16 字符且不能为空")
+		}
+		if !seen[q] {
+			seen[q] = true
+			out = append(out, q)
+		}
+	}
+	if len(out) > 12 {
+		return nil, errors.New("清晰度档位最多 12 个")
+	}
+	return out, nil
 }
 
 // validateSpecDuration enforces the vivid duration rules: only video models
@@ -325,6 +380,9 @@ func validateSpecDuration(kind string, d *upstream.RemoteDuration) error {
 				return errors.New("可选时长需在 1-3600 秒之间")
 			}
 		}
+		// vivid normalizeDuration 同款：离散档去重并按秒数升序落库。
+		slices.Sort(d.Options)
+		d.Options = slices.Compact(d.Options)
 	case "range":
 		minV, maxV := derefInt64(d.Min), derefInt64(d.Max)
 		if minV < 1 || maxV > 3600 || minV > maxV {
@@ -472,16 +530,19 @@ func (s *ChannelService) ImportModels(ctx context.Context, channelID string, spe
 	}
 	seenAliases := make(map[string]string, len(specs)) // localID → 上游 id，别名冲突当场拒绝
 	for _, spec := range specs {
-		upID := strings.TrimSpace(spec.ID)
-		if upID == "" {
-			continue
+		if verr := validateSpecBasics(&spec); verr != nil {
+			return 0, 0, fmt.Errorf("模型 %s：%w", strings.TrimSpace(spec.ID), verr)
 		}
+		upID := spec.ID
 		if verr := validateSpecDuration(spec.Kind, spec.Duration); verr != nil {
 			return 0, 0, fmt.Errorf("模型 %s：%w", upID, verr)
 		}
 		alias := strings.TrimSpace(spec.Alias)
 		if alias == upID {
 			return 0, 0, fmt.Errorf("「%s」别名不能与上游模型同名，留空即可", upID)
+		}
+		if len(alias) > 64 {
+			return 0, 0, fmt.Errorf("模型 %s：别名需为 1-64 字符", upID)
 		}
 		localID := alias
 		if localID == "" {
