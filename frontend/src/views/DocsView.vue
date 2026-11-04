@@ -42,7 +42,7 @@ function modeEmpty(m) {
 }
 
 // ---- 定价(同模型管理的分档展示):代理账号看代理价,某档没设代理价时回退普通价;
-// 普通价为空表示该档不支持,不展示。视频价 = 分辨率价 + 时长价(按秒计价的模型给 /s 价)。
+// 普通价为空表示该档不支持,不展示。视频档位价 = 每秒价(实付 = 单价 × 时长秒数)。
 const isAgent = computed(() => auth.user?.role === 'agent')
 function tierPrice(normal, agent, key) {
   const n = (normal || {})[key]
@@ -54,13 +54,8 @@ function tierPrice(normal, agent, key) {
   return Number(n)
 }
 function resPrice(m, r) { return tierPrice(m.prices, m.prices_agent, r) }
-function durPrice(m, d) { return tierPrice(m.duration_prices, m.duration_prices_agent, d) }
-function perSecondPrice(m) { return tierPrice(m.duration_prices, m.duration_prices_agent, 'per_second') }
 function priceEmpty(m) {
-  if ((m.resolutions || []).some((r) => resPrice(m, r) != null)) return false
-  if (m.type !== 'video') return true
-  if (perSecondPrice(m) != null) return false
-  return !(m.durations || []).some((d) => durPrice(m, d) != null)
+  return !(m.resolutions || []).some((r) => resPrice(m, r) != null)
 }
 // 视频时长展示:固定/离散档列出来;区间档(duration_min/max)显示 min–max s。
 function durText(m) {
@@ -232,7 +227,7 @@ async function copy(text) {
             <tr class="text-left text-[11px] uppercase tracking-wider text-[color:var(--fg-3)] border-b border-white/[0.08]">
               <th class="px-4 py-3 font-medium whitespace-nowrap">model</th>
               <th class="px-4 py-3 font-medium whitespace-nowrap">类型</th>
-              <th class="px-4 py-3 font-medium whitespace-nowrap" title="视频价 = 分辨率价 + 时长价">定价 <span class="normal-case text-white/30">积分</span></th>
+              <th class="px-4 py-3 font-medium whitespace-nowrap" title="视频档位价 = 每秒价,实付 = 单价 × 时长秒数">定价 <span class="normal-case text-white/30">积分</span></th>
               <th class="px-4 py-3 font-medium">能力</th>
             </tr>
           </thead>
@@ -243,13 +238,7 @@ async function copy(text) {
               <td class="px-4 py-3">
                 <div class="flex flex-wrap items-center gap-1 text-[11px]">
                   <template v-for="r in (m.resolutions || [])" :key="'pr'+r">
-                    <span v-if="resPrice(m, r) != null" class="cap cap-price">{{ r }}<b class="ml-1 font-semibold tabular-nums">{{ points(resPrice(m, r)) }}</b></span>
-                  </template>
-                  <template v-if="m.type === 'video'">
-                    <span v-if="perSecondPrice(m) != null" class="cap cap-price">/s<b class="ml-1 font-semibold tabular-nums">{{ points(perSecondPrice(m)) }}</b></span>
-                    <template v-else v-for="d in (m.durations || [])" :key="'pd'+d">
-                      <span v-if="durPrice(m, d) != null" class="cap cap-price">{{ d }}<b class="ml-1 font-semibold tabular-nums">+{{ points(durPrice(m, d)) }}</b></span>
-                    </template>
+                    <span v-if="resPrice(m, r) != null" class="cap cap-price">{{ r }}<b class="ml-1 font-semibold tabular-nums">{{ points(resPrice(m, r)) }}{{ m.type === 'video' ? '/s' : '' }}</b></span>
                   </template>
                   <span v-if="priceEmpty(m)" class="text-white/30">—</span>
                 </div>

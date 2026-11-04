@@ -114,7 +114,7 @@ async function doImport() {
   try {
     const r = await api('/channels/import-models', jsonBody('POST', { id: fetchTarget.value.id, models }))
     if (!r.ok) { fetchErr.value = r.data?.detail || '导入失败'; return }
-    okMsg.value = `已导入 ${models.length} 个模型`
+    okMsg.value = r.data?.message || `已导入 ${models.length} 个模型`
     fetchTarget.value = null
     load()
   } finally {

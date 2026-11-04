@@ -28,9 +28,9 @@ const loading = ref(true)
 const selectedId = ref(props.model?.id || '')
 const alias = ref(props.model?.alias || '')
 const imagePrices = ref({})        // 普通价 { '1K': '', '2K': '', ... } keyed by resolutions
-const videoPrices = ref({})        // 普通价 { '5s': '', '10s': '', ... } keyed by durations
 const imagePricesAgent = ref({})   // 代理价(留空 = 跟随普通价)
-const videoPricesAgent = ref({})   // 代理价(留空 = 跟随普通价)
+// 自定义视频模型的可选时长档（渠道导入模型的时长规格来自上游,不可改）。
+const durPicks = ref([])
 // Display weight — admin-set (NOT a catalog param): higher = higher up the
 // dropdown / model list. Defaults to the stored value in edit mode, else 0.
 const weight = ref(Number(props.model?.weight) || 0)
@@ -60,24 +60,15 @@ const resolutions = computed(() => {
 // Read-only summary shows what's actually supported (stored list), not the
 // offerable palette — for custom models the palette is just the input grid.
 const storedResolutions = computed(() => sortResolutions(entry.value?.resolutions || []))
-// 按秒计价的视频模型（一个 /s 价，实付 = 分辨率价 + 每秒价 × 秒数）。目录用
-// per_second 声明；已入库的模型则看它是否已存了 per_second 价。渠道导入的
-// duration range 模型（duration_min/max，无固定档）也只能走 per_second。
-const isPerSecond = computed(() => {
-  const e = entry.value
-  if (!e) return false
-  return !!e.per_second || e.duration_prices?.per_second != null || (e.type === 'video' && (e.duration_max || 0) > 0 && !(e.durations || []).length)
-})
-
-const durationTiers = computed(() => {
-  const e = entry.value
-  if (!e) return []
-  if (isPerSecond.value) return ['per_second']
-  const ds = e.durations || []
-  const stored = ds.length ? ds : Object.keys(e.duration_prices || {})
-  if (e.provider !== 'custom') return stored
-  return [...new Set([...stored, ...CUSTOM_DUR])].sort(bySeconds)
-})
+// 视频定价语义对齐 vivid：档位价 = 每秒价，实付 = 单价 × 时长秒数。
+// 没有单独的时长价目表；时长只是参数规格（离散 options / 连续 range）。
+const customDurOpts = computed(() =>
+  [...new Set([...CUSTOM_DUR, ...(entry.value?.durations || [])])].sort(bySeconds))
+function toggleDur(d) {
+  durPicks.value = durPicks.value.includes(d)
+    ? durPicks.value.filter((x) => x !== d)
+    : [...durPicks.value, d].sort(bySeconds)
+}
 
 // Dropdown options: catalog rows not already in the managed store.
 const addOptions = computed(() =>
@@ -88,16 +79,11 @@ const addOptions = computed(() =>
 
 function resetPrices(e) {
   imagePrices.value = {}
-  videoPrices.value = {}
   imagePricesAgent.value = {}
-  videoPricesAgent.value = {}
+  durPicks.value = []
   if (!e) return
-  // Both image and video price per resolution; video ALSO prices per duration
-  // (real video price = resolution price + duration price).
   for (const r of resolutions.value) { imagePrices.value[r] = ''; imagePricesAgent.value[r] = '' }
-  if (e.type === 'video') {
-    for (const d of durationTiers.value) { videoPrices.value[d] = ''; videoPricesAgent.value[d] = '' }
-  }
+  if (e.type === 'video' && e.provider === 'custom') durPicks.value = [...(e.durations || [])]
 }
 
 // In add mode, switching the selected model rebuilds the price inputs to match
@@ -110,20 +96,15 @@ onMounted(async () => {
   loading.value = false
   if (isEdit.value) {
     const m = props.model
-    // Resolution prices apply to both; video additionally has duration prices.
-    // Agent prices are an optional overlay (blank = follows the normal price).
+    // Resolution prices apply to both kinds — for video each is a per-second
+    // rate. Agent prices are an optional overlay (blank = follows normal).
     // Iterate the DISPLAYED tier lists (for custom models that's the full
     // palette ∪ stored), so unpriced-but-offerable tiers get blank inputs.
     for (const r of resolutions.value) {
       imagePrices.value[r] = m.prices?.[r] ?? ''
       imagePricesAgent.value[r] = m.prices_agent?.[r] ?? ''
     }
-    if (m.type === 'video') {
-      for (const d of durationTiers.value) {
-        videoPrices.value[d] = m.duration_prices?.[d] ?? ''
-        videoPricesAgent.value[d] = m.duration_prices_agent?.[d] ?? ''
-      }
-    }
+    if (m.type === 'video' && m.provider === 'custom') durPicks.value = [...(m.durations || [])]
   }
 })
 
@@ -147,11 +128,8 @@ async function save() {
   let payload
   if (e.type === 'video') {
     const prices = collect(imagePrices.value, resolutions.value)
-    const duration_prices = collect(videoPrices.value, durationTiers.value)
     const prices_agent = collect(imagePricesAgent.value, resolutions.value)
-    const duration_prices_agent = collect(videoPricesAgent.value, durationTiers.value)
-    if (!Object.keys(prices).length) { error.value = '至少填写一个分辨率价格'; return }
-    if (!Object.keys(duration_prices).length) { error.value = '至少填写一个时长价格'; return }
+    if (!Object.keys(prices).length) { error.value = '至少填写一个每秒价格'; return }
     payload = {
       type: 'video',
       provider: e.provider,
@@ -160,11 +138,12 @@ async function save() {
       // tiers ARE the priced keys — a blanked price retires the tier.
       resolutions: isCustom.value ? sortResolutions(Object.keys(prices)) : (e.resolutions || []),
       prices,
-      durations: isPerSecond.value ? (e.durations || [])
-        : (isCustom.value ? Object.keys(duration_prices).sort(bySeconds) : Object.keys(duration_prices)),
-      duration_prices,
+      // 时长是参数规格不是价格维度：渠道模型随上游带入，自定义模型点选。
+      durations: isCustom.value ? durPicks.value : (e.durations || []),
+      // 清掉旧版逐时长价目表——视频统一按秒计价。
+      duration_prices: {},
       prices_agent,
-      duration_prices_agent,
+      duration_prices_agent: {},
       alias: alias.value.trim(),
       max_reference_images: e.max_reference_images || 0,
       max_reference_videos: e.max_reference_videos || 0,
@@ -287,12 +266,20 @@ async function save() {
             </div>
           </div>
 
-          <!-- ===== PRICE: image = per-quality; video = per-quality + per-duration (additive) ===== -->
+          <!-- 自定义视频模型：可选时长档（渠道模型时长由上游规格带入,只读） -->
+          <div v-if="entry && isVideo && isCustom">
+            <label class="lbl">支持时长 <span class="text-white/35">(点选;全不选 = 不限制)</span></label>
+            <div class="flex flex-wrap gap-1.5">
+              <button v-for="d in customDurOpts" :key="d" type="button" @click="toggleDur(d)"
+                      class="dur-chip" :class="{ on: durPicks.includes(d) }">{{ d }}</button>
+            </div>
+          </div>
+
+          <!-- ===== PRICE: 档位价 — image=每次价, video=每秒价(vivid 语义) ===== -->
           <template v-if="entry">
             <div class="space-y-4">
-              <!-- resolution prices (both image & video): 普通价 + 代理价 -->
               <div>
-                <label class="lbl">{{ isVideo ? '分辨率价格' : '画质价格' }} <span class="text-white/35">(普通价留空 = 不支持该档;代理价留空 = 跟随普通价)</span></label>
+                <label class="lbl">{{ isVideo ? '每秒价格' : '画质价格' }} <span class="text-white/35">(普通价留空 = 不支持该档;代理价留空 = 跟随普通价)</span></label>
                 <div class="space-y-2">
                   <div v-if="resolutions.length" class="flex items-center gap-2 text-[10px] text-white/35 pl-14">
                     <span class="flex-1">普通价</span>
@@ -302,7 +289,7 @@ async function save() {
                     <div class="w-12 shrink-0 text-sm text-white/85 font-mono">{{ r }}</div>
                     <div class="relative flex-1">
                       <input v-model="imagePrices[r]" type="number" min="0" step="1" class="field !pr-10" placeholder="普通价" />
-                      <span class="absolute right-2.5 top-1/2 -translate-y-1/2 text-white/30 text-[10px]">积分</span>
+                      <span class="absolute right-2.5 top-1/2 -translate-y-1/2 text-white/30 text-[10px]">{{ isVideo ? '积分/s' : '积分' }}</span>
                     </div>
                     <div class="relative flex-1">
                       <input v-model="imagePricesAgent[r]" type="number" min="0" step="1" class="field !pr-10" placeholder="跟随普通" />
@@ -313,31 +300,7 @@ async function save() {
                 </div>
               </div>
 
-              <!-- duration prices (video only): per-tier or per-second -->
-              <div v-if="isVideo">
-                <label class="lbl">时长价格 <span class="text-white/35">(代理价留空 = 跟随普通价)</span></label>
-                <div v-if="durationTiers.length" class="space-y-2">
-                  <div class="flex items-center gap-2 text-[10px] text-white/35 pl-14">
-                    <span class="flex-1">普通价</span>
-                    <span class="flex-1">代理价</span>
-                  </div>
-                  <div v-for="d in durationTiers" :key="d" class="flex items-center gap-2">
-                    <div class="w-12 shrink-0 text-sm text-white/85 font-mono">{{ d === 'per_second' ? '/s' : d }}</div>
-                    <div class="relative flex-1">
-                      <input v-model="videoPrices[d]" type="number" min="0" step="1" class="field !pr-10" placeholder="普通价" />
-                      <span class="absolute right-2.5 top-1/2 -translate-y-1/2 text-white/30 text-[10px]">积分</span>
-                    </div>
-                    <div class="relative flex-1">
-                      <input v-model="videoPricesAgent[d]" type="number" min="0" step="1" class="field !pr-10" placeholder="跟随普通" />
-                      <span class="absolute right-2.5 top-1/2 -translate-y-1/2 text-amber-600 text-[10px]">代理</span>
-                    </div>
-                  </div>
-                </div>
-                <p v-else class="text-xs text-white/35">该模型未声明时长档位</p>
-              </div>
-
-              <p v-if="isVideo && !isPerSecond" class="text-[11px] text-white/40">实付 = 分辨率价 + 时长价(例:720p 50 + 5s 30 = 80 积分)</p>
-              <p v-if="isPerSecond" class="text-[11px] text-white/40">实付 = 分辨率价 + 每秒价 × 秒数</p>
+              <p v-if="isVideo" class="text-[11px] text-white/40">实付 = 每秒价 × 时长秒数(例:720p 12 积分/s × 8s = 96 积分)</p>
 
               <!-- display weight: admin-set ordering (not a catalog param) -->
               <div>
@@ -367,6 +330,21 @@ async function save() {
   color: rgb(255 255 255 / 0.55);
   margin-bottom: 0.4rem;
 }
+
+/* custom video duration pick chip */
+.dur-chip {
+  display: inline-flex; align-items: center;
+  padding: 0.3rem 0.7rem;
+  font-size: 0.72rem; font-weight: 500;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  border-radius: 0.5rem;
+  color: rgb(255 255 255 / 0.6);
+  background: rgb(255 255 255 / 0.04);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.08);
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.dur-chip:hover { background: rgb(255 255 255 / 0.08); color: white; }
+.dur-chip.on { background: rgb(255 255 255 / 0.9); color: rgb(15 23 42); }
 
 /* read-only param chip */
 .ro-chip {

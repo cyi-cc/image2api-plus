@@ -347,7 +347,6 @@ type V1ModelItem struct {
 // interval.
 type V1ModelDur struct {
 	Mode    string  `json:"mode"`
-	Seconds int64   `json:"seconds,omitempty"`
 	Min     int64   `json:"min,omitempty"`
 	Max     int64   `json:"max,omitempty"`
 	Options []int64 `json:"options,omitempty"`
@@ -405,25 +404,12 @@ func (s *V1Service) modelSellable(ctx context.Context, item *model.ModelConfig) 
 }
 
 // ModelFullyPriced — 上架门槛（无启停开关，配价即上架）：每个清晰度档位在
-// Prices 里有价；视频模型还要求时长有价（离散档逐档，或区间档按秒价）。
+// Prices 里有价。视频的档位价即每秒价（实付 = 单价 × 时长秒数，vivid 语义），
+// 不再单独配时长价。
 func ModelFullyPriced(item *model.ModelConfig) bool {
 	for _, res := range repo.JSONStrings(item.Resolutions) {
 		if _, ok := jsonMapFloat(item.Prices, res); !ok {
 			return false
-		}
-	}
-	if item.Type == "video" {
-		durs := repo.JSONStrings(item.Durations)
-		if len(durs) > 0 {
-			for _, d := range durs {
-				if _, ok := jsonMapFloat(item.DurationPrices, d); !ok {
-					return false
-				}
-			}
-		} else if item.DurationMin > 0 || item.DurationMax > 0 {
-			if _, ok := jsonMapFloat(item.DurationPrices, "per_second"); !ok {
-				return false
-			}
 		}
 	}
 	return len(repo.JSONStrings(item.Resolutions)) > 0 || len(item.Prices) > 0
@@ -1866,7 +1852,8 @@ func firstPricedResolution(item *model.ModelConfig) string {
 
 // modelPrice returns the charge for (kind, resolution, duration). The set of
 // supported tiers is driven by the NORMAL prices; `agent` only overrides the
-// amount with the agent price when one is set for that tier.
+// amount with the agent price when one is set for that tier. Video tier prices
+// are per-second rates (vivid parity) — the charge is rate × duration seconds.
 func modelPrice(item *model.ModelConfig, kind, resolution, duration string, agent bool) (float64, bool) {
 	if item == nil {
 		return 0, false
@@ -1884,25 +1871,12 @@ func modelPrice(item *model.ModelConfig, kind, resolution, duration string, agen
 		return nv, true
 	}
 	if kind == "video" {
-		rv, rok := tierPrice(item.Prices, item.PricesAgent, resolution)
-		var dv float64
-		var dok bool
-		if pps, hasPerSec := jsonMapFloat(item.DurationPrices, "per_second"); hasPerSec {
-			secs := parseDurationSeconds(duration)
-			dv = pps * float64(secs)
-			dok = true
-			if agent {
-				if av, aok := jsonMapFloat(item.DurationPricesAgent, "per_second"); aok {
-					dv = av * float64(secs)
-				}
-			}
-		} else {
-			dv, dok = tierPrice(item.DurationPrices, item.DurationPricesAgent, duration)
-		}
-		if !rok || !dok {
+		// vivid 语义：档位价 = 每秒价，实付 = 单价 × 时长秒数。
+		uv, uok := tierPrice(item.Prices, item.PricesAgent, resolution)
+		if !uok {
 			return 0, false
 		}
-		return rv + dv, true
+		return uv * float64(parseDurationSeconds(duration)), true
 	}
 	return tierPrice(item.Prices, item.PricesAgent, resolution)
 }

@@ -501,7 +501,6 @@ func modelPreset(m model.ModelConfig) gin.H {
 			durations = append(durations, fmt.Sprintf("%ds", d))
 		}
 	}
-	_, perSecond := m.DurationPrices["per_second"]
 	return gin.H{
 		"key":                  m.EffectiveName(),
 		"id":                   m.ID,
@@ -513,7 +512,7 @@ func modelPreset(m model.ModelConfig) gin.H {
 		"durations":            durations,
 		"duration_min":         m.DurationMin,
 		"duration_max":         m.DurationMax,
-		"per_second":           perSecond,
+		"per_second":           m.Type == "video", // vivid 语义：视频一律按秒计价
 		"max_reference_images": m.MaxReferenceImages,
 		"max_images":           m.MaxReferenceImages,
 		"max_videos":           m.MaxReferenceVideos,

@@ -118,11 +118,12 @@ func (h *ChannelAdminHandler) ImportModels(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"detail": "channel id required"})
 		return
 	}
-	if err := h.channels.ImportModels(c.Request.Context(), body.ID, body.Models); err != nil {
+	created, updated, err := h.channels.ImportModels(c.Request.Context(), body.ID, body.Models)
+	if err != nil {
 		writeUpstreamErr(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"ok": true})
+	c.JSON(http.StatusOK, gin.H{"ok": true, "message": service.ImportSummary(created, updated)})
 }
 
 // writeUpstreamErr translates upstream-protocol errors into sensible admin

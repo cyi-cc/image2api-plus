@@ -31,7 +31,7 @@ const REF_MODE_LABEL = { none: '无', frame: '首帧/首尾帧', asset: '参考�
 
 function capEmpty(m) {
   if (m.type === 'image') return !(m.ratios || []).length && !m.image_to_image && (m.reference_mode === 'none' || !m.reference_mode)
-  return !(m.durations || []).length && !(m.resolutions || []).length && !m.max_reference_images && !caps(m) && !(m.ratios || []).length
+  return !(m.durations || []).length && !(m.duration_max || 0) && !(m.resolutions || []).length && !m.max_reference_images && !caps(m) && !(m.ratios || []).length
 }
 
 async function loadModels() {
@@ -156,34 +156,19 @@ onMounted(loadModels)
               </span>
             </td>
 
-            <!-- Pricing — compact chips: 档位 + 普通价 + 代理价 -->
+            <!-- Pricing — compact chips: 档位 + 普通价 + 代理价（视频档位价=每秒价） -->
             <td class="px-3 py-3.5 align-middle">
-              <div v-if="m.type === 'image'" class="flex flex-wrap gap-1.5">
+              <div class="flex flex-wrap gap-1.5">
                 <span v-for="r in (m.resolutions || [])" :key="r" class="p-chip">
                   <b>{{ r }}</b><em>{{ points(m.prices?.[r]) }}</em><em class="ag">{{ points(m.prices_agent?.[r] ?? m.prices?.[r]) }}</em>
                 </span>
                 <span v-if="!(m.resolutions || []).length" class="text-white/30 text-xs">—</span>
               </div>
-              <div v-else class="flex flex-wrap gap-1.5">
-                <span v-for="r in (m.resolutions || [])" :key="'r'+r" class="p-chip">
-                  <b>{{ r }}</b><em>{{ points(m.prices?.[r]) }}</em><em class="ag">{{ points(m.prices_agent?.[r] ?? m.prices?.[r]) }}</em>
-                </span>
-                <span v-if="m.duration_prices?.per_second != null" class="p-chip">
-                  <b>/s</b><em>{{ points(m.duration_prices.per_second) }}</em><em class="ag">{{ points(m.duration_prices_agent?.per_second ?? m.duration_prices.per_second) }}</em>
-                </span>
-                <span v-else v-for="d in (m.durations || [])" :key="'d'+d" class="p-chip">
-                  <b>{{ d }}</b><em>+{{ points(m.duration_prices?.[d]) }}</em><em class="ag">+{{ points(m.duration_prices_agent?.[d] ?? m.duration_prices?.[d]) }}</em>
-                </span>
-                <span v-if="!(m.resolutions || []).length && !(m.durations || []).length && m.duration_prices?.per_second == null" class="text-white/30 text-xs">—</span>
-              </div>
             </td>
 
-            <!-- 配置 — uniform mono tags: duration, resolutions, refs, ratios -->
+            <!-- 配置 — uniform mono tags: 参考素材在时长之前,再是分辨率/比例 -->
             <td class="px-3 py-3.5 align-middle">
               <div class="flex flex-wrap items-center gap-1">
-                <span v-if="m.type === 'video' && (m.durations || []).length >= 2" class="cfg-tag">{{ m.durations[0] }}–{{ m.durations[m.durations.length - 1] }}</span>
-                <span v-else-if="m.type === 'video' && (m.durations || []).length === 1" class="cfg-tag">{{ m.durations[0] }}</span>
-                <span v-if="m.type === 'image'" v-for="r in (m.resolutions || [])" :key="'ir'+r" class="cfg-tag">{{ r }}</span>
                 <span v-if="m.reference_mode === 'frame' && m.max_reference_images > 0" class="cfg-tag">首尾帧{{ Math.min(m.max_reference_images, 2) }}</span>
                 <span v-if="m.reference_mode === 'frame' && m.max_reference_images > 2" class="cfg-tag">参考图{{ refImages(m) }}</span>
                 <span v-else-if="m.reference_mode && m.reference_mode !== 'none' && m.reference_mode !== 'frame' && m.max_reference_images > 0" class="cfg-tag">参考图{{ refImages(m) }}</span>
@@ -192,6 +177,10 @@ onMounted(loadModels)
                   <span v-if="caps(m).videos" class="cfg-tag">视频{{ caps(m).videos }}</span>
                   <span v-if="caps(m).audios" class="cfg-tag">音频{{ caps(m).audios }}</span>
                 </template>
+                <span v-if="m.type === 'video' && (m.durations || []).length >= 2" class="cfg-tag">{{ m.durations[0] }}–{{ m.durations[m.durations.length - 1] }}</span>
+                <span v-else-if="m.type === 'video' && (m.durations || []).length === 1" class="cfg-tag">{{ m.durations[0] }}</span>
+                <span v-else-if="m.type === 'video' && (m.duration_max || 0) > 0" class="cfg-tag">{{ m.duration_min }}–{{ m.duration_max }}s</span>
+                <span v-if="m.type === 'image'" v-for="r in (m.resolutions || [])" :key="'ir'+r" class="cfg-tag">{{ r }}</span>
                 <span v-for="r in (m.ratios || [])" :key="'rt'+r" class="cfg-tag">{{ r }}</span>
                 <span v-if="capEmpty(m)" class="text-white/30 text-xs">—</span>
               </div>

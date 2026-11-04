@@ -98,9 +98,9 @@ const resolutions = computed(() => {
   return mode.value === 'video' ? ['720p'] : ['1K']
 })
 const durations = computed(() => {
-  // duration_prices arrives as a JSON object whose keys Go sorts alphabetically
-  // ("10s" before "5s"). Re-sort by the numeric seconds so the shortest is first.
-  const keys = Object.keys(model.value?.duration_prices || {})
+  // 离散时长档来自模型规格（options）；按秒数升序，最短档在前。
+  const keys = (model.value?.durations || [])
+    .slice()
     .sort((a, b) => parseFloat(a) - parseFloat(b))
   if (keys.length) return keys
   return familyPreset.value?.durations || ['5s']
@@ -148,17 +148,17 @@ const isSeedanceModel = computed(() => /^seedance/.test(model.value?.id || ''))
 const supportsMediaRefs = computed(() =>
   isSeedanceModel.value || maxVideosRaw.value > 0 || maxAudiosRaw.value > 0)
 
-const perSecondRate = computed(() => {
-  if (mode.value !== 'video' || !model.value) return null
-  const n = model.value.duration_prices?.per_second
-  if (n == null) return null
-  return isAgent.value ? (model.value.duration_prices_agent?.per_second ?? n) : n
-})
+// 连续时长（range 规格:duration_min/max 且没有离散档）走滑杆;
+// 离散 options 档走时长按钮。视频一律按秒计价（档位价 = 每秒价）。
+const durIsRange = computed(() =>
+  mode.value === 'video' && !!model.value &&
+  (model.value.duration_max || 0) > 0 && !(model.value.durations || []).length)
 const secsRange = computed(() => {
-  if (!perSecondRate.value) return null
-  const ds = (model.value.durations || []).map(parseFloat).filter(n => !isNaN(n))
-  if (ds.length >= 2) return { min: ds[0], max: ds[ds.length - 1] }
-  return { min: 4, max: 15 }
+  if (!durIsRange.value) return null
+  return {
+    min: Math.max(1, Number(model.value.duration_min) || 1),
+    max: Number(model.value.duration_max),
+  }
 })
 const secs = ref(secsRange.value?.min || 5)
 watch(secsRange, (r) => { if (r && (secs.value < r.min || secs.value > r.max)) secs.value = r.min })
@@ -191,11 +191,12 @@ const price = computed(() => {
   if (!model.value) return null
   const m = model.value
   if (mode.value === 'video') {
-    const rp = tierPrice(m.prices, m.prices_agent, resolution.value)
-    if (perSecondRate.value) return rp + perSecondRate.value * secs.value
-    const dp = tierPrice(m.duration_prices, m.duration_prices_agent, duration.value)
-    if (rp == null || dp == null) return null
-    return rp + dp
+    // vivid 语义：档位价 = 每秒价,实付 = 单价 × 时长秒数。
+    const rate = tierPrice(m.prices, m.prices_agent, resolution.value)
+    if (rate == null) return null
+    const durSecs = durIsRange.value ? secs.value : parseFloat(duration.value)
+    if (!durSecs) return null
+    return rate * durSecs
   }
   const base = tierPrice(m.prices, m.prices_agent, resolution.value)
   if (base == null) return null
@@ -583,7 +584,7 @@ async function fireOne() {
     prompt: prompt.value,
     ratio: ratio.value,
     resolution: resolution.value,
-    duration: mode.value === 'video' ? (perSecondRate.value ? secs.value + 's' : duration.value) : '',
+    duration: mode.value === 'video' ? (durIsRange.value ? secs.value + 's' : duration.value) : '',
     deai: mode.value === 'image' && deaiEnabled.value ? deai.value : false,
     status: 'pending',
     url: '',
@@ -606,7 +607,7 @@ async function fireOne() {
   const payload = {
     model: task.model, prompt: task.prompt, ratio: task.ratio, resolution: task.resolution,
   }
-  if (task.kind === 'video') { payload.duration = perSecondRate.value ? secs.value + 's' : task.duration; if (refMode.value !== refModeDefault.value) payload.reference_mode = refMode.value }
+  if (task.kind === 'video') { payload.duration = durIsRange.value ? secs.value + 's' : task.duration; if (refMode.value !== refModeDefault.value) payload.reference_mode = refMode.value }
   if (task.kind === 'image' && task.deai) payload.deai = true
   if (refsSnapshot.length) {
     const refs = await Promise.all(refsSnapshot.map(refToBase64))
@@ -903,14 +904,14 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <!-- per-second slider -->
-      <div v-if="perSecondRate && secsRange">
+      <!-- 连续时长（range 规格）滑杆 -->
+      <div v-if="durIsRange && secsRange">
         <label class="block text-xs font-medium text-slate-500 mb-1.5">时长 <span class="text-slate-400 font-normal tabular-nums">{{ secs }}s</span></label>
         <input type="range" v-model.number="secs" :min="secsRange.min" :max="secsRange.max" step="1"
                class="w-full accent-sky-500 h-2 rounded-lg appearance-none bg-slate-200 cursor-pointer" />
         <div class="flex justify-between text-[10px] text-slate-400 mt-0.5"><span>{{ secsRange.min }}s</span><span>{{ secsRange.max }}s</span></div>
       </div>
-      <div v-if="mode === 'video' && durations.length > 0 && !perSecondRate">
+      <div v-if="mode === 'video' && durations.length > 0 && !durIsRange">
         <label class="block text-xs font-medium text-slate-500 mb-1.5">时长</label>
         <div class="flex flex-wrap gap-1.5">
           <button v-for="d in durations" :key="d" type="button" @click="duration = d"

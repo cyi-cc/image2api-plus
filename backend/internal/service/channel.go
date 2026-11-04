@@ -260,7 +260,7 @@ func (s *ChannelService) syncChannelModels(ctx context.Context, channelID string
 	if len(upstreamIDs) == 0 {
 		return "", fmt.Errorf("上游模型均规格异常，已跳过同步：%s", strings.Join(skipped, "；"))
 	}
-	if err := s.ImportModels(ctx, channelID, specs); err != nil {
+	if _, _, err := s.ImportModels(ctx, channelID, specs); err != nil {
 		return "", fmt.Errorf("模型同步失败：%w", err)
 	}
 	if err := s.channels.UnbindExcept(ctx, channelID, upstreamIDs); err != nil {
@@ -299,14 +299,48 @@ func normalizeRemoteModel(m upstream.RemoteModel) (ChannelModelSpec, error) {
 	default:
 		return spec, fmt.Errorf("未知类型 %q", spec.Kind)
 	}
-	if spec.Duration != nil {
-		switch spec.Duration.Mode {
-		case "options", "range":
-		default:
-			return spec, errors.New("时长模式仅支持 options / range")
-		}
+	if err := validateSpecDuration(spec.Kind, spec.Duration); err != nil {
+		return spec, err
 	}
 	return spec, nil
+}
+
+// validateSpecDuration enforces the vivid duration rules: only video models
+// read the duration field (image/text ignore it), and video must declare one —
+// options = 1-12 discrete seconds (each 1-3600), range = 1 ≤ min ≤ max ≤ 3600.
+func validateSpecDuration(kind string, d *upstream.RemoteDuration) error {
+	if kind != "video" {
+		return nil
+	}
+	if d == nil {
+		return errors.New("视频模型缺少时长能力描述")
+	}
+	switch d.Mode {
+	case "options":
+		if len(d.Options) == 0 || len(d.Options) > 12 {
+			return errors.New("可选时长需为 1-12 个")
+		}
+		for _, v := range d.Options {
+			if v < 1 || v > 3600 {
+				return errors.New("可选时长需在 1-3600 秒之间")
+			}
+		}
+	case "range":
+		minV, maxV := derefInt64(d.Min), derefInt64(d.Max)
+		if minV < 1 || maxV > 3600 || minV > maxV {
+			return errors.New("时长范围需满足 1 ≤ 最小 ≤ 最大 ≤ 3600")
+		}
+	default:
+		return errors.New("时长模式仅支持 options / range")
+	}
+	return nil
+}
+
+func derefInt64(p *int64) int64 {
+	if p == nil {
+		return 0
+	}
+	return *p
 }
 
 // Delete removes a channel, its bindings, and any local model that ends up
@@ -425,14 +459,16 @@ func (s *ChannelService) resolveCreds(ctx context.Context, id, base, key string)
 
 // ImportModels creates/updates local model rows for the ticked specs and binds
 // them to the channel. Pricing stays whatever the local row already has
-// (empty for new rows — admin prices them in 模型管理).
-func (s *ChannelService) ImportModels(ctx context.Context, channelID string, specs []ChannelModelSpec) error {
+// (empty for new rows — admin prices them in 模型管理). Returns the number of
+// newly created / spec-updated models; an existing row whose spec already
+// matches the upstream is neither counted nor rewritten.
+func (s *ChannelService) ImportModels(ctx context.Context, channelID string, specs []ChannelModelSpec) (created, updated int, err error) {
 	ch, err := s.channels.Get(ctx, channelID)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	if len(specs) > 50 {
-		return errors.New("单次最多导入 50 个模型")
+		return 0, 0, errors.New("单次最多导入 50 个模型")
 	}
 	seenAliases := make(map[string]string, len(specs)) // localID → 上游 id，别名冲突当场拒绝
 	for _, spec := range specs {
@@ -440,19 +476,19 @@ func (s *ChannelService) ImportModels(ctx context.Context, channelID string, spe
 		if upID == "" {
 			continue
 		}
-		if spec.Duration != nil && spec.Duration.Mode != "options" && spec.Duration.Mode != "range" {
-			return fmt.Errorf("模型 %s：时长模式仅支持 options / range", upID)
+		if verr := validateSpecDuration(spec.Kind, spec.Duration); verr != nil {
+			return 0, 0, fmt.Errorf("模型 %s：%w", upID, verr)
 		}
 		alias := strings.TrimSpace(spec.Alias)
 		if alias == upID {
-			return fmt.Errorf("「%s」别名不能与上游模型同名，留空即可", upID)
+			return 0, 0, fmt.Errorf("「%s」别名不能与上游模型同名，留空即可", upID)
 		}
 		localID := alias
 		if localID == "" {
 			localID = upID
 		}
 		if prev, dup := seenAliases[localID]; dup && prev != upID {
-			return fmt.Errorf("别名 %s 被多个上游模型复用", localID)
+			return 0, 0, fmt.Errorf("别名 %s 被多个上游模型复用", localID)
 		}
 		seenAliases[localID] = upID
 		// GetAny: 软删行也纳入——重导同一模型时复活原行，计数/定价不丢。
@@ -461,14 +497,15 @@ func (s *ChannelService) ImportModels(ctx context.Context, channelID string, spe
 			existing = nil
 		}
 		if existing != nil && existing.Type != "" && spec.Kind != "" && existing.Type != spec.Kind {
-			return fmt.Errorf("模型 %s 已存在且类型不同（%s）", localID, existing.Type)
+			return 0, 0, fmt.Errorf("模型 %s 已存在且类型不同（%s）", localID, existing.Type)
 		}
 		var local *model.ModelConfig
 		if existing != nil && existing.ID == localID {
 			local = existing
 		}
-		patch := modelPatchFromSpec(spec, local)
-		if local == nil {
+		switch {
+		case local == nil:
+			patch := modelPatchFromSpec(spec, nil)
 			local = &model.ModelConfig{
 				ID:        localID,
 				Name:      localID,
@@ -480,21 +517,94 @@ func (s *ChannelService) ImportModels(ctx context.Context, channelID string, spe
 			}
 			applySpec(local, patch)
 			if err := s.models.Create(ctx, local); err != nil {
-				return fmt.Errorf("model %s: %w", localID, err)
+				return 0, 0, fmt.Errorf("model %s: %w", localID, err)
 			}
-		} else {
+			created++
+		case local.DeletedAt.Valid || !modelSpecUnchanged(local, spec):
+			// 规格有变化（或软删行复活）才算“更新”；原样重导不打扰定价行。
+			patch := modelPatchFromSpec(spec, local)
 			if local.DeletedAt.Valid {
 				patch["deleted_at"] = nil // revive
 			}
 			if _, err := s.models.UpdateAny(ctx, localID, patch); err != nil {
-				return fmt.Errorf("model %s: %w", localID, err)
+				return 0, 0, fmt.Errorf("model %s: %w", localID, err)
 			}
+			updated++
 		}
 		if err := s.channels.Bind(ctx, ch.ID, localID, upID); err != nil {
-			return err
+			return 0, 0, err
 		}
 	}
-	return nil
+	return created, updated, nil
+}
+
+// ImportSummary renders the post-import result line (vivid parity):
+// "新增 N 个、更新 M 个模型"，all-unchanged → "所有模型均已是最新版本".
+func ImportSummary(created, updated int) string {
+	parts := make([]string, 0, 2)
+	if created > 0 {
+		parts = append(parts, fmt.Sprintf("新增 %d 个", created))
+	}
+	if updated > 0 {
+		parts = append(parts, fmt.Sprintf("更新 %d 个", updated))
+	}
+	if len(parts) == 0 {
+		return "所有模型均已是最新版本"
+	}
+	return strings.Join(parts, "、") + "模型"
+}
+
+// modelSpecUnchanged reports whether the stored row already matches the
+// upstream spec field-for-field — only a mismatch counts as an "update".
+func modelSpecUnchanged(m *model.ModelConfig, spec ChannelModelSpec) bool {
+	if !strSlicesEqual(repo.JSONStrings(m.Resolutions), spec.Qualities) {
+		return false
+	}
+	if int64(m.MaxReferenceImages) != spec.RefImages ||
+		int64(m.MaxReferenceVideos) != spec.RefVideos ||
+		int64(m.MaxReferenceAudios) != spec.RefAudios ||
+		int64(m.MaxRefVideoSeconds) != spec.RefVideoSeconds ||
+		int64(m.MaxRefAudioSeconds) != spec.RefAudioSeconds {
+		return false
+	}
+	// The derived fields the patch writes when refs are accepted.
+	if spec.RefImages+spec.RefVideos+spec.RefAudios > 0 {
+		if m.ReferenceMode != "asset" || m.ImageToImage != (spec.RefImages > 0) {
+			return false
+		}
+	}
+	if spec.Kind == "video" && spec.Duration != nil {
+		switch spec.Duration.Mode {
+		case "options":
+			want := make([]string, 0, len(spec.Duration.Options))
+			for _, s := range spec.Duration.Options {
+				want = append(want, fmt.Sprintf("%ds", s))
+			}
+			if !strSlicesEqual(repo.JSONStrings(m.Durations), want) ||
+				m.DurationMin != 0 || m.DurationMax != 0 {
+				return false
+			}
+		case "range":
+			if len(repo.JSONStrings(m.Durations)) != 0 ||
+				m.DurationMin != int(derefInt64(spec.Duration.Min)) ||
+				m.DurationMax != int(derefInt64(spec.Duration.Max)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func strSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // modelPatchFromSpec maps an upstream model spec onto model_configs columns.
@@ -514,7 +624,8 @@ func modelPatchFromSpec(spec ChannelModelSpec, existing *model.ModelConfig) map[
 		patch["reference_mode"] = "asset"
 		patch["image_to_image"] = spec.RefImages > 0
 	}
-	if d := spec.Duration; d != nil {
+	// 时长只对 video 生效（image/text 无视上游 duration 字段，同 vivid）。
+	if d := spec.Duration; d != nil && spec.Kind == "video" {
 		switch d.Mode {
 		case "options":
 			opts := make([]string, 0, len(d.Options))
@@ -524,7 +635,8 @@ func modelPatchFromSpec(spec ChannelModelSpec, existing *model.ModelConfig) map[
 			patch["durations"] = jsonArray(opts)
 			patch["duration_min"], patch["duration_max"] = int64(0), int64(0)
 		case "range":
-			patch["duration_min"], patch["duration_max"] = d.Min, d.Max
+			patch["durations"] = jsonArray([]string{})
+			patch["duration_min"], patch["duration_max"] = derefInt64(d.Min), derefInt64(d.Max)
 		}
 	}
 	return patch

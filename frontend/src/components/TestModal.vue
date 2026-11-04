@@ -37,11 +37,18 @@ const resolutions = (props.model.resolutions && props.model.resolutions.length)
   : (isVideo ? ['720p'] : ['2K'])
 
 const durations = computed(() => {
-  // duration_prices keys come back alphabetically from Go ("10s" before "5s");
-  // sort by numeric seconds so the shortest is first.
-  const keys = Object.keys(props.model?.duration_prices || {})
+  // 时长是参数规格：离散 options 直接列；range 规格展开整数秒（上限 61 防爆）。
+  const opts = (props.model?.durations || [])
+    .slice()
     .sort((a, b) => parseFloat(a) - parseFloat(b))
-  if (keys.length) return keys
+  if (opts.length) return opts
+  const lo = Number(props.model?.duration_min) || 0
+  const hi = Number(props.model?.duration_max) || 0
+  if (hi >= lo && lo > 0) {
+    const out = []
+    for (let d = lo; d <= hi && out.length < 61; d++) out.push(`${d}s`)
+    if (out.length) return out
+  }
   if (familyPreset.value?.durations?.length) return familyPreset.value.durations
   return ['5s', '10s']
 })

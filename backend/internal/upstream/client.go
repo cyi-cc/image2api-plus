@@ -96,16 +96,19 @@ type RemoteModel struct {
 	RefVideoSeconds int64 `json:"refVideoSeconds,omitempty"`
 	RefAudioSeconds int64 `json:"refAudioSeconds,omitempty"`
 	// Bound is set by the admin fetch-models endpoint only: true when this
-	// upstream id is already bound to that channel locally.
-	Bound bool `json:"bound,omitempty"`
+	// upstream id is already bound to that channel locally. Not omitempty —
+	// the field must round-trip through the admin UI (vivid parity: a missing
+	// false reads the same as an absent field downstream).
+	Bound bool `json:"bound"`
 }
 
-// RemoteDuration mirrors the duration spec of a vivid model item.
+// RemoteDuration mirrors the duration spec of a vivid model item. Min/Max are
+// pointers so a range spec can tell "absent" from "0" on import validation
+// (options-mode items omit them entirely).
 type RemoteDuration struct {
 	Mode    string  `json:"mode"` // options | range
-	Seconds int64   `json:"seconds,omitempty"`
-	Min     int64   `json:"min,omitempty"`
-	Max     int64   `json:"max,omitempty"`
+	Min     *int64  `json:"min,omitempty"`
+	Max     *int64  `json:"max,omitempty"`
 	Options []int64 `json:"options,omitempty"`
 }
 
