@@ -529,7 +529,19 @@ func (s *AdminWriteService) validateModelNameSpace(ctx context.Context, selfID, 
 	return nil
 }
 
+// DeleteModel 删除无渠道绑定的模型（软删，同 vivid）：保留历史计数与定价，
+// 重新导入即复活。仍有渠道绑定时拒绝——解绑入口是渠道管理（同步上游模型或
+// 删除渠道）。
 func (s *AdminWriteService) DeleteModel(ctx context.Context, modelID string) error {
+	if s.channels != nil {
+		ids, err := s.channels.ChannelIDsByModel(ctx, modelID)
+		if err != nil {
+			return err
+		}
+		if len(ids) > 0 {
+			return errors.New("模型仍被渠道绑定：请先在渠道管理同步上游模型或删除对应渠道")
+		}
+	}
 	rows, err := s.models.Delete(ctx, modelID)
 	if err != nil {
 		return err

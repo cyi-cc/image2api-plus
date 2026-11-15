@@ -100,6 +100,12 @@ type RemoteModel struct {
 	// the field must round-trip through the admin UI (vivid parity: a missing
 	// false reads the same as an absent field downstream).
 	Bound bool `json:"bound"`
+	// Missing is likewise fetch-models-only: true on rows the channel binds
+	// locally but the upstream no longer offers (sync dialog cleanup items).
+	Missing bool `json:"missing"`
+	// Alias on a Missing row echoes the local model id when it differs from
+	// the upstream id — the UI shows the name the admin knows the model by.
+	Alias string `json:"alias,omitempty"`
 }
 
 // RemoteDuration mirrors the duration spec of a vivid model item. Min/Max are

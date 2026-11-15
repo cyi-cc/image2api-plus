@@ -46,23 +46,23 @@ func NewChannelService(channels *repo.ChannelRepository, models *repo.ModelRepos
 // upstream balance probe (nil when the upstream doesn't implement /v1/balance
 // or the probe failed).
 type ChannelView struct {
-	ID              string   `json:"id"`
-	Name            string   `json:"name"`
-	BaseURL         string   `json:"base_url"`
-	Enabled         bool     `json:"enabled"`
-	Concurrency     int      `json:"concurrency"`
-	Weight          int      `json:"weight"`
-	Models          []string `json:"models"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	BaseURL     string   `json:"base_url"`
+	Enabled     bool     `json:"enabled"`
+	Concurrency int      `json:"concurrency"`
+	Weight      int      `json:"weight"`
+	Models      []string `json:"models"`
 	// RunningCount 运行中 = Redis 并发槽位实时计数（与调度器同源）；
 	// FailCount 失败数 = event_logs 实时聚合（channel 数少，无需预计算）。
-	RunningCount    int64    `json:"running_count"`
-	FailCount       int64    `json:"fail_count"`
-	SuccessTotal    int64    `json:"success_total"`
-	UsedCredits     float64  `json:"used_credits"`
-	UpstreamBalance *int64   `json:"upstream_balance"`
-	LastUsedAt      *int64   `json:"last_used_at"`
-	CreatedAt       int64    `json:"created_at"`
-	UpdatedAt       int64    `json:"updated_at"`
+	RunningCount    int64   `json:"running_count"`
+	FailCount       int64   `json:"fail_count"`
+	SuccessTotal    int64   `json:"success_total"`
+	UsedCredits     float64 `json:"used_credits"`
+	UpstreamBalance *int64  `json:"upstream_balance"`
+	LastUsedAt      *int64  `json:"last_used_at"`
+	CreatedAt       int64   `json:"created_at"`
+	UpdatedAt       int64   `json:"updated_at"`
 }
 
 func (s *ChannelService) List(ctx context.Context) ([]ChannelView, error) {
@@ -261,7 +261,25 @@ func (s *ChannelService) syncChannelModels(ctx context.Context, channelID string
 	if len(upstreamIDs) == 0 {
 		return "", fmt.Errorf("上游模型均规格异常，已跳过同步：%s", strings.Join(skipped, "；"))
 	}
-	if _, _, err := s.ImportModels(ctx, channelID, specs); err != nil {
+	// 同步前记录将被解绑的模型，用于同步结果提示（上游已移除，不再静默消失）。
+	upstreamSet := make(map[string]bool, len(upstreamIDs))
+	for _, id := range upstreamIDs {
+		upstreamSet[id] = true
+	}
+	stale := make([]string, 0)
+	if bound, berr := s.channels.UpstreamModelMap(ctx, channelID); berr == nil {
+		for localID, upID := range bound {
+			effective := upID
+			if effective == "" {
+				effective = localID
+			}
+			if !upstreamSet[effective] {
+				stale = append(stale, localID)
+			}
+		}
+	}
+	slices.Sort(stale)
+	if _, err := s.ImportModels(ctx, channelID, specs, nil); err != nil {
 		return "", fmt.Errorf("模型同步失败：%w", err)
 	}
 	if err := s.channels.UnbindExcept(ctx, channelID, upstreamIDs); err != nil {
@@ -272,10 +290,14 @@ func (s *ChannelService) syncChannelModels(ctx context.Context, channelID string
 			_, _ = s.models.Delete(ctx, mid)
 		}
 	}
-	if len(skipped) > 0 {
-		return fmt.Sprintf("已同步上游模型，跳过 %d 个异常项：%s", len(skipped), strings.Join(skipped, "；")), nil
+	notes := make([]string, 0, 2)
+	if len(stale) > 0 {
+		notes = append(notes, fmt.Sprintf("上游已移除模型：%s", strings.Join(stale, "、")))
 	}
-	return "", nil
+	if len(skipped) > 0 {
+		notes = append(notes, fmt.Sprintf("跳过 %d 个异常项：%s", len(skipped), strings.Join(skipped, "；")))
+	}
+	return strings.Join(notes, "；"), nil
 }
 
 // normalizeRemoteModel validates an upstream /v1/models item into an import
@@ -446,20 +468,77 @@ func (s *ChannelService) FetchModels(ctx context.Context, d FetchModelsDto) ([]u
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(d.ID) != "" {
+	if strings.TrimSpace(d.ID) != "" && len(items) > 0 {
+		upstreamSet := make(map[string]struct{}, len(items))
+		for _, m := range items {
+			upstreamSet[m.ID] = struct{}{}
+		}
 		if bound, berr := s.channels.UpstreamModelMap(ctx, d.ID); berr == nil && len(bound) > 0 {
-			set := make(map[string]struct{}, len(bound))
-			for _, upID := range bound {
-				set[upID] = struct{}{}
+			// bound 是 localID→upstream_model；生效上游标识为 upstream_model 空时
+			// 回退 localID（与 UnbindExcept 的 COALESCE 同口径）。
+			boundEffective := make(map[string]string, len(bound))
+			for localID, upID := range bound {
+				effective := upID
+				if effective == "" {
+					effective = localID
+				}
+				boundEffective[effective] = localID
 			}
 			for i := range items {
-				if _, ok := set[items[i].ID]; ok {
+				if _, ok := boundEffective[items[i].ID]; ok {
 					items[i].Bound = true
 				}
+			}
+			// 本渠道已绑定、但上游已不再提供：随列表返回 missing 项，前端单列
+			// 「上游已移除」区勾选清理（vivid parity）。上游空清单已在上方拦截，
+			// 不会把整批绑定误判为移除。
+			for effective, localID := range boundEffective {
+				if _, ok := upstreamSet[effective]; ok {
+					continue
+				}
+				m, gerr := s.models.GetAny(ctx, localID)
+				if gerr != nil || m == nil {
+					continue
+				}
+				items = append(items, missingRemoteModel(m, effective))
 			}
 		}
 	}
 	return items, nil
+}
+
+// missingRemoteModel 已绑定但上游已移除的本地模型 → 同步弹窗待清理项。
+// ID 取上游标识（解绑/清理的定位键），Alias 回填本地上架名便于展示（同 vivid
+// missingModelSpec）。
+func missingRemoteModel(m *model.ModelConfig, upstreamID string) upstream.RemoteModel {
+	item := upstream.RemoteModel{
+		ID:              upstreamID,
+		Kind:            m.Type,
+		Qualities:       repo.JSONStrings(m.Resolutions),
+		RefImages:       int64(m.MaxReferenceImages),
+		RefVideos:       int64(m.MaxReferenceVideos),
+		RefAudios:       int64(m.MaxReferenceAudios),
+		RefVideoSeconds: int64(m.MaxRefVideoSeconds),
+		RefAudioSeconds: int64(m.MaxRefAudioSeconds),
+		Bound:           true,
+		Missing:         true,
+	}
+	if m.ID != upstreamID {
+		item.Alias = m.ID
+	}
+	if m.Type == "video" {
+		if durs := repo.JSONStrings(m.Durations); len(durs) > 0 {
+			opts := make([]int64, 0, len(durs))
+			for _, d := range durs {
+				opts = append(opts, int64(parseDurationSeconds(d)))
+			}
+			item.Duration = &upstream.RemoteDuration{Mode: "options", Options: opts}
+		} else if m.DurationMin > 0 || m.DurationMax > 0 {
+			lo, hi := int64(m.DurationMin), int64(m.DurationMax)
+			item.Duration = &upstream.RemoteDuration{Mode: "range", Min: &lo, Max: &hi}
+		}
+	}
+	return item
 }
 
 // PurgeOrphanModels sweeps model_configs rows left over from the provider era:
@@ -515,50 +594,67 @@ func (s *ChannelService) resolveCreds(ctx context.Context, id, base, key string)
 	return base, strings.TrimSpace(key), nil
 }
 
+// ImportResult tallies what one import pass did: models created / spec-updated,
+// bindings removed because the upstream dropped the model, and orphan local
+// models soft-deleted afterwards.
+type ImportResult struct {
+	Created int
+	Updated int
+	Removed int
+	Cleaned int
+}
+
 // ImportModels creates/updates local model rows for the ticked specs and binds
-// them to the channel. Pricing stays whatever the local row already has
-// (empty for new rows — admin prices them in 模型管理). Returns the number of
-// newly created / spec-updated models; an existing row whose spec already
-// matches the upstream is neither counted nor rewritten.
-func (s *ChannelService) ImportModels(ctx context.Context, channelID string, specs []ChannelModelSpec) (created, updated int, err error) {
+// them to the channel; removeMissing 中的上游标识同步解绑，失去全部渠道的模型
+// 软删（vivid 同款）。Pricing stays whatever the local row already has
+// (empty for new rows — admin prices them in 模型管理). An existing row whose
+// spec already matches the upstream is neither counted nor rewritten.
+func (s *ChannelService) ImportModels(ctx context.Context, channelID string, specs []ChannelModelSpec, removeMissing []string) (ImportResult, error) {
+	var res ImportResult
 	ch, err := s.channels.Get(ctx, channelID)
 	if err != nil {
-		return 0, 0, err
+		return res, err
 	}
 	if len(specs) > 50 {
-		return 0, 0, errors.New("单次最多导入 50 个模型")
+		return res, errors.New("单次最多导入 50 个模型")
+	}
+	removeMissing, err = normalizeRemoveMissing(removeMissing)
+	if err != nil {
+		return res, err
 	}
 	seenAliases := make(map[string]string, len(specs)) // localID → 上游 id，别名冲突当场拒绝
+	selectedUpstream := make(map[string]bool, len(specs))
 	for _, spec := range specs {
 		if verr := validateSpecBasics(&spec); verr != nil {
-			return 0, 0, fmt.Errorf("模型 %s：%w", strings.TrimSpace(spec.ID), verr)
+			return res, fmt.Errorf("模型 %s：%w", strings.TrimSpace(spec.ID), verr)
 		}
 		upID := spec.ID
 		if verr := validateSpecDuration(spec.Kind, spec.Duration); verr != nil {
-			return 0, 0, fmt.Errorf("模型 %s：%w", upID, verr)
+			return res, fmt.Errorf("模型 %s：%w", upID, verr)
 		}
 		alias := strings.TrimSpace(spec.Alias)
 		if alias == upID {
-			return 0, 0, fmt.Errorf("「%s」别名不能与上游模型同名，留空即可", upID)
+			return res, fmt.Errorf("「%s」别名不能与上游模型同名，留空即可", upID)
 		}
 		if len(alias) > 64 {
-			return 0, 0, fmt.Errorf("模型 %s：别名需为 1-64 字符", upID)
+			return res, fmt.Errorf("模型 %s：别名需为 1-64 字符", upID)
 		}
 		localID := alias
 		if localID == "" {
 			localID = upID
 		}
 		if prev, dup := seenAliases[localID]; dup && prev != upID {
-			return 0, 0, fmt.Errorf("别名 %s 被多个上游模型复用", localID)
+			return res, fmt.Errorf("别名 %s 被多个上游模型复用", localID)
 		}
 		seenAliases[localID] = upID
+		selectedUpstream[upID] = true
 		// GetAny: 软删行也纳入——重导同一模型时复活原行，计数/定价不丢。
 		existing, gerr := s.models.GetAny(ctx, localID)
 		if gerr != nil && !errors.Is(gerr, gorm.ErrRecordNotFound) {
 			existing = nil
 		}
 		if existing != nil && existing.Type != "" && spec.Kind != "" && existing.Type != spec.Kind {
-			return 0, 0, fmt.Errorf("模型 %s 已存在且类型不同（%s）", localID, existing.Type)
+			return res, fmt.Errorf("模型 %s 已存在且类型不同（%s）", localID, existing.Type)
 		}
 		var local *model.ModelConfig
 		if existing != nil && existing.ID == localID {
@@ -578,9 +674,9 @@ func (s *ChannelService) ImportModels(ctx context.Context, channelID string, spe
 			}
 			applySpec(local, patch)
 			if err := s.models.Create(ctx, local); err != nil {
-				return 0, 0, fmt.Errorf("model %s: %w", localID, err)
+				return res, fmt.Errorf("model %s: %w", localID, err)
 			}
-			created++
+			res.Created++
 		case local.DeletedAt.Valid || !modelSpecUnchanged(local, spec):
 			// 规格有变化（或软删行复活）才算“更新”；原样重导不打扰定价行。
 			patch := modelPatchFromSpec(spec, local)
@@ -588,31 +684,86 @@ func (s *ChannelService) ImportModels(ctx context.Context, channelID string, spe
 				patch["deleted_at"] = nil // revive
 			}
 			if _, err := s.models.UpdateAny(ctx, localID, patch); err != nil {
-				return 0, 0, fmt.Errorf("model %s: %w", localID, err)
+				return res, fmt.Errorf("model %s: %w", localID, err)
 			}
-			updated++
+			res.Updated++
 		}
 		if err := s.channels.Bind(ctx, ch.ID, localID, upID); err != nil {
-			return 0, 0, err
+			return res, err
 		}
 	}
-	return created, updated, nil
+	// 同一上游标识既被勾选导入又在清理列表时以导入为准，避免刚绑定就被解绑。
+	removeMissing = slices.DeleteFunc(removeMissing, func(upstreamID string) bool {
+		return selectedUpstream[upstreamID]
+	})
+	for _, upstreamID := range removeMissing {
+		n, derr := s.channels.UnbindByUpstream(ctx, ch.ID, upstreamID)
+		if derr != nil {
+			return res, fmt.Errorf("channel: unlink model %s failed: %w", upstreamID, derr)
+		}
+		res.Removed += int(n)
+	}
+	// 顺手清掉无渠道模型（vivid 同款）：这类模型无法派单，只会在前台露出一个
+	// 下单必失败的入口。软删保留历史计数与定价，重导即复活。
+	orphans, oerr := s.channels.OrphanModelIDs(ctx)
+	if oerr != nil {
+		return res, fmt.Errorf("channel: orphan scan failed: %w", oerr)
+	}
+	for _, mid := range orphans {
+		if _, derr := s.models.Delete(ctx, mid); derr != nil {
+			return res, fmt.Errorf("channel: delete orphan model %s failed: %w", mid, derr)
+		}
+		res.Cleaned++
+	}
+	return res, nil
+}
+
+// normalizeRemoveMissing 清理列表去空去重 + 长度校验；空数组 = 本次不清理。
+func normalizeRemoveMissing(in []string) ([]string, error) {
+	if len(in) > 200 {
+		return nil, errors.New("单次最多清理 200 个模型")
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if len(id) > 64 {
+			return nil, errors.New("上游模型标识需为 1-64 字符")
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out, nil
 }
 
 // ImportSummary renders the post-import result line (vivid parity):
-// "新增 N 个、更新 M 个模型"，all-unchanged → "所有模型均已是最新版本".
-func ImportSummary(created, updated int) string {
-	parts := make([]string, 0, 2)
-	if created > 0 {
-		parts = append(parts, fmt.Sprintf("新增 %d 个", created))
+// "新增 N 个模型、更新 M 个模型、移除 K 个上游已移除模型、清理 J 个无渠道模型"，
+// all-unchanged → "所有模型均已是最新版本".
+func ImportSummary(res ImportResult) string {
+	parts := make([]string, 0, 4)
+	if res.Created > 0 {
+		parts = append(parts, fmt.Sprintf("新增 %d 个模型", res.Created))
 	}
-	if updated > 0 {
-		parts = append(parts, fmt.Sprintf("更新 %d 个", updated))
+	if res.Updated > 0 {
+		parts = append(parts, fmt.Sprintf("更新 %d 个模型", res.Updated))
+	}
+	if res.Removed > 0 {
+		parts = append(parts, fmt.Sprintf("移除 %d 个上游已移除模型", res.Removed))
+	}
+	// Cleaned 含刚解绑的模型；扣除后才是原本就无渠道的存量脏数据。
+	if extra := res.Cleaned - res.Removed; extra > 0 {
+		parts = append(parts, fmt.Sprintf("清理 %d 个无渠道模型", extra))
 	}
 	if len(parts) == 0 {
 		return "所有模型均已是最新版本"
 	}
-	return strings.Join(parts, "、") + "模型"
+	return strings.Join(parts, "、")
 }
 
 // modelSpecUnchanged reports whether the stored row already matches the

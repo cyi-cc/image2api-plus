@@ -46,7 +46,7 @@ function openEdit(m) { editing.value = { ...m }; showForm.value = true }
 function onSaved() { showForm.value = false; loadModels() }
 
 async function remove(m) {
-  if (!confirm(`确认删除模型 ${m.id}?`)) return
+  if (!confirm(`模型「${m.id}」已没有渠道绑定，确认删除？历史计数与定价会保留，重新导入即可恢复。`)) return
   await api(`/managed-models/${encodeURIComponent(m.id)}`, { method: 'DELETE' })
   loadModels()
 }
@@ -146,6 +146,7 @@ onMounted(loadModels)
               <div class="font-mono text-[12.5px] text-white/90 truncate" :title="m.id">{{ m.alias || m.name || m.id }}</div>
               <div class="mt-1 text-[10.5px] text-white/45 truncate" :title="(m.channels || []).join('、')">
                 {{ (m.channels || []).length ? m.channels.join('、') : (m.provider === 'channel' ? '渠道导入' : (m.provider || '—')) }} · 权重 {{ m.weight || 0 }}
+                <span v-if="!(m.channels || []).length" class="no-channel">无渠道</span>
               </div>
             </td>
 
@@ -212,7 +213,7 @@ onMounted(loadModels)
                 <button @click="openEdit(m)" class="act" title="编辑">
                   <Icon name="config" class="w-3.5 h-3.5" />
                 </button>
-                <button @click="remove(m)" class="act danger" title="删除">
+                <button v-if="!(m.channels || []).length" @click="remove(m)" class="act danger" title="删除（无渠道绑定）">
                   <Icon name="trash" class="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -258,6 +259,13 @@ onMounted(loadModels)
   font-size: 11px; font-weight: 600; color: var(--fg-2);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   white-space: nowrap;
+}
+
+/* --- 无渠道标记（无绑定渠道的模型才可删除） --- */
+.no-channel {
+  display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px;
+  font-size: 10px; font-weight: 700; color: #b45309;
+  background: rgb(245 158 11 / 0.12); box-shadow: inset 0 0 0 1px rgb(245 158 11 / 0.3);
 }
 
 /* --- compact square icon button for the actions column --- */

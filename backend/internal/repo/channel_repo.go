@@ -89,6 +89,16 @@ func (r *ChannelRepository) UnbindExcept(ctx context.Context, channelID string, 
 		Delete(&model.ChannelModel{}).Error
 }
 
+// UnbindByUpstream deletes the binding on one channel matching an upstream
+// model id (upstream_model, falling back to model_id for legacy rows) — the
+// sync dialog's confirmed-removal counterpart. Returns rows removed.
+func (r *ChannelRepository) UnbindByUpstream(ctx context.Context, channelID, upstreamID string) (int64, error) {
+	res := r.db.WithContext(ctx).
+		Where("channel_id = ? AND COALESCE(NULLIF(upstream_model, ''), model_id) = ?", channelID, upstreamID).
+		Delete(&model.ChannelModel{})
+	return res.RowsAffected, res.Error
+}
+
 func (r *ChannelRepository) DeleteBindingsByChannel(ctx context.Context, channelID string) error {
 	return r.db.WithContext(ctx).Delete(&model.ChannelModel{}, "channel_id = ?", channelID).Error
 }

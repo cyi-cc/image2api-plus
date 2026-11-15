@@ -111,19 +111,25 @@ func (h *ChannelAdminHandler) SyncModels(c *gin.Context) {
 // model rows on first import).
 func (h *ChannelAdminHandler) ImportModels(c *gin.Context) {
 	var body struct {
-		ID     string                     `json:"id"`
-		Models []service.ChannelModelSpec `json:"models"`
+		ID                 string                     `json:"id"`
+		Models             []service.ChannelModelSpec `json:"models"`
+		RemoveMissing      []string                   `json:"remove_missing"`
+		RemoveMissingCamel []string                   `json:"removeMissing"` // vivid 同款字段名,兼容
 	}
 	if err := c.ShouldBindJSON(&body); err != nil || strings.TrimSpace(body.ID) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"detail": "channel id required"})
 		return
 	}
-	created, updated, err := h.channels.ImportModels(c.Request.Context(), body.ID, body.Models)
+	removeMissing := body.RemoveMissing
+	if len(removeMissing) == 0 {
+		removeMissing = body.RemoveMissingCamel
+	}
+	res, err := h.channels.ImportModels(c.Request.Context(), body.ID, body.Models, removeMissing)
 	if err != nil {
 		writeUpstreamErr(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"ok": true, "message": service.ImportSummary(created, updated)})
+	c.JSON(http.StatusOK, gin.H{"ok": true, "message": service.ImportSummary(res)})
 }
 
 // writeUpstreamErr translates upstream-protocol errors into sensible admin
