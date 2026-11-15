@@ -116,6 +116,23 @@ const regBusy = ref(false); const regSaved = ref(false)
 const smtp = reactive({ host: '', port: 587, username: '', password: '', from_addr: '', use_tls: true })
 const smtpBusy = ref(false); const smtpSaved = ref(false)
 
+// ---- captcha (cyi-captcha 人机验证,vivid 同款) ----
+const captcha = reactive({ domain: '', site_key: '', secret_key: '' })
+const capBusy = ref(false); const capSaved = ref(false); const capErr = ref('')
+async function loadCaptcha() {
+  const r = await api('/settings/captcha')
+  if (r.ok && r.data) Object.assign(captcha, r.data)
+}
+async function saveCaptcha() {
+  capBusy.value = true; capSaved.value = false; capErr.value = ''
+  const payload = { domain: captcha.domain, site_key: captcha.site_key }
+  if (captcha.secret_key && captcha.secret_key !== '***') payload.secret_key = captcha.secret_key
+  const r = await api('/settings/captcha', jsonBody('PUT', payload))
+  capBusy.value = false
+  if (r.ok) { capSaved.value = true; setTimeout(() => (capSaved.value = false), 2000); loadCaptcha() }
+  else capErr.value = r.data?.detail || '保存失败'
+}
+
 // ---- rewards ----
 const credits = reactive({ checkin_enabled: true, checkin_reward: 3, invite_enabled: true, invite_reward: 3, cdk_redeem_enabled: true })
 const credBusy = ref(false); const credSaved = ref(false)
@@ -288,7 +305,7 @@ async function saveCredits() {
   if (r.ok) { credSaved.value = true; setTimeout(() => (credSaved.value = false), 2000) }
 }
 
-onMounted(() => { loadSite(); loadReg(); loadSmtp(); loadCredits(); loadAnnouncement(); loadPay(); loadProxy(); loadLogs(); loadMedia(); loadDeai() })
+onMounted(() => { loadSite(); loadReg(); loadSmtp(); loadCaptcha(); loadCredits(); loadAnnouncement(); loadPay(); loadProxy(); loadLogs(); loadMedia(); loadDeai() })
 </script>
 
 <template>
@@ -441,6 +458,25 @@ onMounted(() => { loadSite(); loadReg(); loadSmtp(); loadCredits(); loadAnnounce
         </div>
         <p v-if="!smtpConfigured" class="text-xs text-slate-400 mt-1.5">请先保存 SMTP 配置后再测试。</p>
         <p v-else-if="testMsg" class="text-xs mt-1.5" :class="testOk ? 'text-emerald-600' : 'text-rose-600'">{{ testMsg }}</p>
+      </div>
+    </div>
+
+    <!-- captcha -->
+    <div class="card p-5">
+      <div class="flex items-center justify-between mb-4">
+        <h2 class="text-sm font-semibold">人机验证</h2>
+        <span v-if="capSaved" class="text-xs text-emerald-600">已保存 ✓</span>
+      </div>
+      <p class="text-xs text-slate-400 mb-4">第三方人机验证服务（cyi-captcha）。配置后用户获取邮箱验证码前需先完成验证；服务域名与 Site Key 留空即停用。</p>
+      <div class="grid sm:grid-cols-2 gap-3">
+        <div class="sm:col-span-2"><label class="flbl">服务域名</label><input v-model="captcha.domain" type="url" placeholder="例如：https://box.cyi.cc" class="field" /></div>
+        <div><label class="flbl">Site Key（站点公钥）</label><input v-model="captcha.site_key" type="text" placeholder="例如：pk_xxxxxxxx" class="field" /></div>
+        <div><label class="flbl">Secret Key（核销密钥）</label><input v-model="captcha.secret_key" type="password" placeholder="例如：sk_xxxxxxxx" class="field" /></div>
+      </div>
+      <p class="text-xs text-slate-400 mt-2">Site Key 用于前端嵌入验证组件，Secret Key 用于后端核销（留空或原样掩码表示不修改）。三项配齐才启用。</p>
+      <div class="mt-4 flex items-center gap-3">
+        <button @click="saveCaptcha" :disabled="capBusy" class="btn-primary">{{ capBusy ? '保存中…' : '保存设置' }}</button>
+        <span v-if="capErr" class="text-xs text-rose-600">{{ capErr }}</span>
       </div>
     </div>
 

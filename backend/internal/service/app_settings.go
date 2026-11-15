@@ -52,13 +52,22 @@ type CreditSettings struct {
 // 画图台 — charged on top of the model's image price when the toggle is on.
 type DeAISettings struct {
 	Enabled bool `json:"enabled"`
-	Price1K int `json:"price_1k"`
-	Price2K int `json:"price_2k"`
-	Price4K int `json:"price_4k"`
+	Price1K int  `json:"price_1k"`
+	Price2K int  `json:"price_2k"`
+	Price4K int  `json:"price_4k"`
 }
 
 type ProxySettings struct {
 	Proxy string `json:"proxy"`
+}
+
+// CaptchaSettings is the third-party human-verification (cyi-captcha) config,
+// vivid parity: 服务域名 + Site Key + Secret Key 三项配齐才启用；域名与
+// Site Key 留空即停用（Secret 留库休眠，与 SMTP 密码一样无法经界面清空）。
+type CaptchaSettings struct {
+	Domain    string `json:"domain"`
+	SiteKey   string `json:"site_key"`
+	SecretKey string `json:"secret_key"` // masked ("***") on read
 }
 
 type RetentionSettings struct {
@@ -284,6 +293,62 @@ func (s *AppSettingsService) TestSMTP(ctx context.Context, to string) error {
 	return s.smtp.SendCode(ctx, cfg, to, "123456", "register")
 }
 
+func (s *AppSettingsService) Captcha(ctx context.Context) (*CaptchaSettings, error) {
+	domain, err := s.settings.GetValue(ctx, "captcha.domain")
+	if err != nil {
+		return nil, err
+	}
+	siteKey, err := s.settings.GetValue(ctx, "captcha.site_key")
+	if err != nil {
+		return nil, err
+	}
+	secret, err := s.settings.GetValue(ctx, "captcha.secret_key")
+	if err != nil {
+		return nil, err
+	}
+	return &CaptchaSettings{
+		Domain:    strings.TrimSpace(domain),
+		SiteKey:   strings.TrimSpace(siteKey),
+		SecretKey: maskedSecret(secret),
+	}, nil
+}
+
+func (s *AppSettingsService) SaveCaptcha(ctx context.Context, in CaptchaSettings) (*CaptchaSettings, error) {
+	domain := strings.TrimRight(strings.TrimSpace(in.Domain), "/")
+	siteKey := strings.TrimSpace(in.SiteKey)
+	secret := strings.TrimSpace(in.SecretKey)
+
+	updates := map[string]string{
+		"captcha.domain":   domain,
+		"captcha.site_key": siteKey,
+	}
+	// 联动校验（vivid 同款）：域名、Site Key、Secret Key 配了就必须配齐；
+	// 停用请将域名与 Site Key 留空。密钥留空或原样掩码表示不修改。
+	effectiveSecret := secret
+	if effectiveSecret == "" || effectiveSecret == "***" {
+		stored, err := s.settings.GetValue(ctx, "captcha.secret_key")
+		if err != nil {
+			return nil, err
+		}
+		effectiveSecret = strings.TrimSpace(stored)
+	} else {
+		updates["captcha.secret_key"] = secret
+	}
+	if domain != "" || siteKey != "" {
+		if domain == "" || siteKey == "" || effectiveSecret == "" {
+			return nil, errors.New("人机验证需同时配置服务域名、Site Key 和 Secret Key；停用请将域名与 Site Key 留空")
+		}
+		if u, err := url.Parse(domain); err != nil ||
+			(u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, errors.New("验证码服务域名需为 http(s) 地址，例如 https://box.cyi.cc")
+		}
+	}
+	if err := s.settings.UpsertValues(ctx, updates); err != nil {
+		return nil, err
+	}
+	return s.Captcha(ctx)
+}
+
 func (s *AppSettingsService) Proxy(ctx context.Context) (*ProxySettings, error) {
 	proxy, err := s.settings.GetValue(ctx, "proxy.url")
 	if err != nil {
@@ -422,10 +487,10 @@ func (s *AppSettingsService) SaveCredits(ctx context.Context, in CreditSettings)
 		in.InviteReward = 0
 	}
 	if err := s.settings.UpsertValues(ctx, map[string]string{
-		"credits.checkin_enabled":   strconv.FormatBool(in.CheckinEnabled),
-		"credits.checkin_reward":    strconv.Itoa(in.CheckinReward),
-		"credits.invite_enabled":    strconv.FormatBool(in.InviteEnabled),
-		"credits.invite_reward":     strconv.Itoa(in.InviteReward),
+		"credits.checkin_enabled":    strconv.FormatBool(in.CheckinEnabled),
+		"credits.checkin_reward":     strconv.Itoa(in.CheckinReward),
+		"credits.invite_enabled":     strconv.FormatBool(in.InviteEnabled),
+		"credits.invite_reward":      strconv.Itoa(in.InviteReward),
 		"credits.cdk_redeem_enabled": strconv.FormatBool(in.CDKRedeemEnabled),
 	}); err != nil {
 		return nil, err

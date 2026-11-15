@@ -4,7 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -220,7 +225,43 @@ func (s *AuthService) Login(ctx context.Context, identifier, password, ip string
 	return user, token, payload, nil
 }
 
-func (s *AuthService) SendCode(ctx context.Context, email, purpose string) error {
+// verifyCaptcha 第三方人机验证（cyi-captcha）核销（vivid 同款）：
+// GET {captcha.domain}/v1/captcha/check?secret=…&token=…，返回 {"code":1} 即
+// 通过；token 一次性且 2 分钟内有效。域名或密钥未配置（站点未启用验证码）时
+// 直接放行。
+func (s *AuthService) verifyCaptcha(ctx context.Context, token string) error {
+	domain, _ := s.settings.GetValue(ctx, "captcha.domain")
+	secret, _ := s.settings.GetValue(ctx, "captcha.secret_key")
+	if strings.TrimSpace(domain) == "" || strings.TrimSpace(secret) == "" {
+		return nil
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return errors.New("请先完成人机验证")
+	}
+	checkURL := strings.TrimSuffix(strings.TrimSpace(domain), "/") + "/v1/captcha/check" +
+		"?secret=" + url.QueryEscape(strings.TrimSpace(secret)) + "&token=" + url.QueryEscape(token)
+	client := &http.Client{Timeout: 8 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checkURL, nil)
+	if err != nil {
+		return fmt.Errorf("auth: build captcha check request failed: %v", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return errors.New("人机验证服务不可用，请稍后重试")
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var out struct {
+		Code int `json:"code"`
+	}
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &out) != nil || out.Code != 1 {
+		return errors.New("人机验证未通过，请重新验证")
+	}
+	return nil
+}
+
+func (s *AuthService) SendCode(ctx context.Context, email, purpose, captchaToken string) error {
 	cfg, err := s.loadAuthSettings(ctx)
 	if err != nil {
 		return err
@@ -242,6 +283,11 @@ func (s *AuthService) SendCode(ctx context.Context, email, purpose string) error
 
 	if purpose == "register" && !EmailDomainAllowed(normalizedEmail, cfg.AllowedDomains) {
 		return errors.New("该邮箱后缀不允许注册")
+	}
+
+	// 人机验证核销：token 一次性，参数校验全部通过后才消耗（同 vivid）。
+	if err := s.verifyCaptcha(ctx, captchaToken); err != nil {
+		return err
 	}
 
 	code, err := s.codes.Issue(ctx, normalizedEmail, purpose)
@@ -445,7 +491,7 @@ func (s *AuthService) AuthConfig(ctx context.Context) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	out := map[string]any{
 		"open":                  settings.Open,
 		"email_code":            settings.EmailCode,
 		"allow_password_reset":  settings.AllowPasswordReset,
@@ -456,7 +502,17 @@ func (s *AuthService) AuthConfig(ctx context.Context) (map[string]any, error) {
 		"invite_enabled":        credits.InviteEnabled,
 		"invite_reward":         credits.InviteReward,
 		"server_time":           time.Now().Unix(),
-	}, nil
+	}
+	// 人机验证三项配齐才下发（vivid parity）：前端凭此决定是否嵌入第三方
+	// widget；只配了一半（保存校验会拦截，这里防御）同样视为未启用。
+	capDomain, _ := s.settings.GetValue(ctx, "captcha.domain")
+	capSiteKey, _ := s.settings.GetValue(ctx, "captcha.site_key")
+	capSecret, _ := s.settings.GetValue(ctx, "captcha.secret_key")
+	if capDomain != "" && capSiteKey != "" && capSecret != "" {
+		out["captcha_domain"] = capDomain
+		out["captcha_site_key"] = capSiteKey
+	}
+	return out, nil
 }
 
 func (s *AuthService) PublicUser(ctx context.Context, user *model.User) (map[string]any, error) {

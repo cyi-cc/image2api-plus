@@ -159,6 +159,29 @@ func (h *AppSettingsHandler) SMTPTest(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true, "detail": "测试邮件已发送"})
 }
 
+func (h *AppSettingsHandler) CaptchaGet(c *gin.Context) {
+	data, err := h.settings.Captcha(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to load captcha settings"})
+		return
+	}
+	c.JSON(http.StatusOK, data)
+}
+
+func (h *AppSettingsHandler) CaptchaPut(c *gin.Context) {
+	var body service.CaptchaSettings
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"detail": "invalid request body"})
+		return
+	}
+	data, err := h.settings.SaveCaptcha(c.Request.Context(), body)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"detail": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "data": data})
+}
+
 func (h *AppSettingsHandler) ProxyGet(c *gin.Context) {
 	data, err := h.settings.Proxy(c.Request.Context())
 	if err != nil {

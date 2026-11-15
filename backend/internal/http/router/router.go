@@ -178,6 +178,8 @@ func New(cfg *config.Config, auth *service.AuthService, handlers Handlers) *gin.
 			settings.GET("/smtp", handlers.AppSettings.SMTPGet)
 			settings.PUT("/smtp", handlers.AppSettings.SMTPPut)
 			settings.POST("/smtp/test", handlers.AppSettings.SMTPTest)
+			settings.GET("/captcha", handlers.AppSettings.CaptchaGet)
+			settings.PUT("/captcha", handlers.AppSettings.CaptchaPut)
 			settings.GET("/proxy", handlers.AppSettings.ProxyGet)
 			settings.PUT("/proxy", handlers.AppSettings.ProxyPut)
 			settings.POST("/proxy/test", handlers.AppSettings.ProxyTest)

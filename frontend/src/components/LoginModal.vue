@@ -5,12 +5,13 @@ import { ref, reactive, computed, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { auth, setSession, closeLogin } from '../auth'
 import Logo from './Logo.vue'
+import CaptchaWidget from './CaptchaWidget.vue'
 
 const BASE = import.meta.env.VITE_API_BASE || ''
 const router = useRouter()
 
 const mode = ref('login')          // login | register | forgot
-const cfg = reactive({ open: true, email_code: false, allow_password_reset: true, has_admin: true })
+const cfg = reactive({ open: true, email_code: false, allow_password_reset: true, has_admin: true, captcha_domain: '', captcha_site_key: '' })
 // `identifier` is the login field (email OR username); `email` is only used by
 // register/forgot, where an actual email address is required.
 const form = reactive({ identifier: '', username: '', email: '', password: '', code: '' })
@@ -20,6 +21,7 @@ const notice = ref('')
 const showPw = ref(false)          // password visibility toggle
 const codeCooldown = ref(0)        // seconds left before re-sending
 const sendingCode = ref(false)     // request in flight → spinner on the button
+const captchaOpen = ref(false)     // cyi-captcha 人机验证弹窗
 let cooldownTimer = null
 
 // Per-mode copy for the header so each tab reads as its own little page.
@@ -47,15 +49,35 @@ async function loadConfig() {
   } catch { /* offline — keep defaults */ }
 }
 
-async function sendCode() {
+// 站点配置了人机验证（域名 + sitekey 由 /auth/config 下发）才弹验证弹窗；
+// 未配置时点击「获取验证码」直接发码（vivid 同款流程）。
+const captchaConfigured = computed(() =>
+  !!(cfg.captcha_domain && cfg.captcha_site_key))
+
+function requestCode() {
   error.value = ''; notice.value = ''
   if (!form.email) { error.value = '请先输入邮箱'; return }
   if (codeCooldown.value > 0 || sendingCode.value) return
+  if (captchaConfigured.value) captchaOpen.value = true
+  else sendCode('')
+}
+
+// 人机验证完成：拿到一次性 token 自动提交发码请求并关闭弹窗。
+function onCaptchaDone(cap) {
+  captchaOpen.value = false
+  sendCode(cap.token)
+}
+
+async function sendCode(captchaToken) {
   // Spin while the request is in flight; only start the countdown once the
   // server actually accepts the send (so a failure lets the user retry at once).
   sendingCode.value = true
   try {
-    const r = await post('/auth/send-code', { email: form.email, purpose: mode.value === 'forgot' ? 'reset' : 'register' })
+    const r = await post('/auth/send-code', {
+      email: form.email,
+      purpose: mode.value === 'forgot' ? 'reset' : 'register',
+      captcha_token: captchaToken,
+    })
     if (!r.ok) { error.value = r.detail || '验证码发送失败'; return }
     notice.value = '验证码已发送,请查收邮箱'
     codeCooldown.value = 60
@@ -70,6 +92,7 @@ async function sendCode() {
 
 function switchMode(m) {
   mode.value = m
+  captchaOpen.value = false
   error.value = ''; notice.value = ''; showPw.value = false
   // Clear all inputs on tab switch so a password/email typed under one tab
   // doesn't carry over (and read as an auto-filled value) into another.
@@ -80,7 +103,7 @@ function switchMode(m) {
 // Reset + reload config every time the modal opens. Honour startMode so an
 // invite link can open straight on the register tab.
 watch(() => auth.loginOpen, (open) => {
-  if (!open) return
+  if (!open) { captchaOpen.value = false; return }
   error.value = ''; notice.value = ''; showPw.value = false
   form.identifier = ''; form.username = ''; form.email = ''; form.password = ''; form.code = ''
   loadConfig()
@@ -227,7 +250,7 @@ async function submit() {
                 <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 11 3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
                 <input v-model="form.code" type="text" maxlength="6" inputmode="numeric" placeholder="邮箱验证码(6位数字)" class="fld tracking-[0.3em]" />
               </div>
-              <button type="button" @click="sendCode" :disabled="codeCooldown > 0 || sendingCode" class="code-btn">
+              <button type="button" @click="requestCode" :disabled="codeCooldown > 0 || sendingCode" class="code-btn">
                 <svg v-if="sendingCode" class="code-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
                   <path d="M21 12a9 9 0 1 1-6.219-8.56" />
                 </svg>
@@ -253,6 +276,13 @@ async function submit() {
           <p v-if="!cfg.open && cfg.has_admin" class="text-xs text-[color:var(--fg-3)] mt-4 text-center">当前未开放注册,请联系管理员开通账号。</p>
         </div>
       </div>
+      <CaptchaWidget
+        :open="captchaOpen"
+        :domain="cfg.captcha_domain"
+        :sitekey="cfg.captcha_site_key"
+        @close="captchaOpen = false"
+        @done="onCaptchaDone"
+      />
     </div>
   </transition>
 </template>

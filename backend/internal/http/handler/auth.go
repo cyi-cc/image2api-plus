@@ -38,8 +38,10 @@ func (h *AuthHandler) Config(c *gin.Context) {
 
 func (h *AuthHandler) SendCode(c *gin.Context) {
 	var body struct {
-		Email   string `json:"email"`
-		Purpose string `json:"purpose"`
+		Email             string `json:"email"`
+		Purpose           string `json:"purpose"`
+		CaptchaToken      string `json:"captcha_token"`
+		CaptchaTokenCamel string `json:"captchaToken"` // vivid 同款字段名,兼容
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"detail": "invalid request body"})
@@ -54,7 +56,11 @@ func (h *AuthHandler) SendCode(c *gin.Context) {
 			return
 		}
 	}
-	if err := h.auth.SendCode(c.Request.Context(), body.Email, body.Purpose); err != nil {
+	captchaToken := strings.TrimSpace(body.CaptchaToken)
+	if captchaToken == "" {
+		captchaToken = strings.TrimSpace(body.CaptchaTokenCamel)
+	}
+	if err := h.auth.SendCode(c.Request.Context(), body.Email, body.Purpose, captchaToken); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"detail": err.Error()})
 		return
 	}
