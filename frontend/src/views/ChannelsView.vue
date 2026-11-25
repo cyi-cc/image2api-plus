@@ -11,6 +11,8 @@ const loading = ref(false)
 const err = ref('')
 const warn = ref('')          // 保存后自动同步的非致命告警
 const okMsg = ref('')         // 同步模型成功提示
+const balances = ref(new Map()) // 渠道 id → 上游余额；单独拉取，不阻塞列表
+const balancesLoading = ref(false)
 
 // create/edit form
 const form = ref(null)
@@ -38,9 +40,27 @@ async function load() {
   loading.value = true
   err.value = ''
   const r = await api('/channels')
-  if (r.ok) channels.value = r.data?.data || []
-  else err.value = r.data?.detail || '渠道加载失败'
+  if (r.ok) {
+    channels.value = r.data?.data || []
+    balances.value = new Map()
+    if (channels.value.length) loadBalances()
+  } else {
+    err.value = r.data?.detail || '渠道加载失败'
+  }
   loading.value = false
+}
+
+// 余额探测单独走一路：单个上游超时/不可达只显示 "-"，不拖慢渠道列表。
+async function loadBalances() {
+  balancesLoading.value = true
+  try {
+    const r = await api('/channels/balances')
+    if (r.ok) balances.value = new Map((r.data?.data || []).map((x) => [x.id, x.upstream_balance]))
+  } catch {
+    // 余额只是辅助信息，失败保持 "-"
+  } finally {
+    balancesLoading.value = false
+  }
 }
 
 function openAdd() {
@@ -84,7 +104,7 @@ async function toggle(c) {
 }
 
 async function del(c) {
-  if (!confirm(`确认删除渠道「${c.name || c.base_url}」？其绑定的模型若没有其他渠道接入，将一并删除。`)) return
+  if (!confirm(`确认删除渠道「${c.name || c.base_url}」？失去最后一个启用渠道的模型将自动下架，模型、规格和定价仍保留。`)) return
   const r = await api('/channels/delete', jsonBody('POST', { id: c.id }))
   if (!r.ok) { err.value = r.data?.detail || '删除失败'; return }
   channels.value = channels.value.filter((x) => x.id !== c.id)
@@ -129,7 +149,7 @@ async function doImport() {
   if (dup) { fetchErr.value = `${dup.id}的别名与上游模型名相同，别名只在需要改名时设置，同名请留空`; return }
   if (toRemove.length) {
     const names = toRemove.map((s) => s.alias || s.id)
-    if (!confirm(`以下模型上游已移除：\n${names.join('、')}\n\n同步后将解除本渠道绑定；没有其他渠道使用时一并删除。确认同步？`)) return
+    if (!confirm(`以下模型上游已移除：\n${names.join('、')}\n\n同步后将解除本渠道绑定；模型、规格和定价仍保留。确认同步？`)) return
   }
   const models = availableSpecs.value.filter((s) => picked.value.has(s.id))
     .map((s) => { const { bound, missing, ...rest } = s; return rest })
@@ -214,7 +234,10 @@ onMounted(load)
               <td class="text-right tabular-nums">{{ (c.success_total || 0).toLocaleString() }}</td>
               <td class="text-right tabular-nums" :class="c.fail_count > 0 ? 'text-rose-600' : ''">{{ (c.fail_count || 0).toLocaleString() }}</td>
               <td class="text-right tabular-nums">{{ (c.used_credits || 0).toLocaleString() }}</td>
-              <td class="text-right tabular-nums">{{ c.upstream_balance == null ? '-' : c.upstream_balance.toLocaleString() }}</td>
+              <td class="text-right tabular-nums">
+                <span v-if="balancesLoading" class="text-white/30">…</span>
+                <template v-else>{{ balances.get(c.id) == null ? '-' : balances.get(c.id).toLocaleString() }}</template>
+              </td>
               <td>
                 <button @click="toggle(c)" class="inline-flex items-center gap-1.5 text-xs"
                         :class="c.enabled ? 'text-emerald-600' : 'text-white/40'">
@@ -306,7 +329,7 @@ onMounted(load)
             <template v-else>
               <div v-if="missingSpecs.length" class="stale-banner">
                 <Icon name="info" class="w-4 h-4 shrink-0 mt-0.5" />
-                <span>上游已移除 {{ missingSpecs.length }} 个模型：{{ missingNames }}。同步将解除本渠道绑定；没有其他渠道使用时一并删除。</span>
+                <span>上游已移除 {{ missingSpecs.length }} 个模型：{{ missingNames }}。同步将解除本渠道绑定；模型、规格和定价仍保留。</span>
               </div>
               <div v-if="availableSpecs.length" class="space-y-2 max-h-[400px] overflow-y-auto p-0.5">
                 <div v-for="s in availableSpecs" :key="s.id" @click="togglePick(s.id)"

@@ -40,6 +40,22 @@ func (r *ChannelRepository) Get(ctx context.Context, id string) (*model.Channel,
 	return &item, nil
 }
 
+// GetForUpdate loads a channel under a row lock so save / import / sync /
+// delete serialize against each other (vivid: admission lock). Must run inside
+// a transaction.
+func (r *ChannelRepository) GetForUpdate(ctx context.Context, id string) (*model.Channel, error) {
+	var item model.Channel
+	if err := r.db.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).First(&item, "id = ?", id).Error; err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+// Transaction runs fn in one DB transaction; repos built from tx share it.
+func (r *ChannelRepository) Transaction(ctx context.Context, fn func(tx *gorm.DB) error) error {
+	return r.db.WithContext(ctx).Transaction(fn)
+}
+
 func (r *ChannelRepository) Create(ctx context.Context, item *model.Channel) error {
 	return r.db.WithContext(ctx).Create(item).Error
 }

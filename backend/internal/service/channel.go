@@ -42,9 +42,9 @@ func NewChannelService(channels *repo.ChannelRepository, models *repo.ModelRepos
 	return &ChannelService{channels: channels, models: models, events: events, conc: conc, up: up, secret: sum[:]}
 }
 
-// ChannelView is the admin list row: local stats + bound model names + a live
-// upstream balance probe (nil when the upstream doesn't implement /v1/balance
-// or the probe failed).
+// ChannelView is the admin list row: local stats + bound model names. Upstream
+// balances are loaded separately by ListBalances so a slow upstream cannot
+// delay the list (vivid parity).
 type ChannelView struct {
 	ID          string   `json:"id"`
 	Name        string   `json:"name"`
@@ -55,14 +55,20 @@ type ChannelView struct {
 	Models      []string `json:"models"`
 	// RunningCount 运行中 = Redis 并发槽位实时计数（与调度器同源）；
 	// FailCount 失败数 = event_logs 实时聚合（channel 数少，无需预计算）。
-	RunningCount    int64   `json:"running_count"`
-	FailCount       int64   `json:"fail_count"`
-	SuccessTotal    int64   `json:"success_total"`
-	UsedCredits     float64 `json:"used_credits"`
-	UpstreamBalance *int64  `json:"upstream_balance"`
-	LastUsedAt      *int64  `json:"last_used_at"`
-	CreatedAt       int64   `json:"created_at"`
-	UpdatedAt       int64   `json:"updated_at"`
+	RunningCount int64   `json:"running_count"`
+	FailCount    int64   `json:"fail_count"`
+	SuccessTotal int64   `json:"success_total"`
+	UsedCredits  float64 `json:"used_credits"`
+	LastUsedAt   *int64  `json:"last_used_at"`
+	CreatedAt    int64   `json:"created_at"`
+	UpdatedAt    int64   `json:"updated_at"`
+}
+
+// ChannelBalance is one upstream /v1/balance probe result. A nil balance means
+// the upstream does not implement the endpoint or the probe failed.
+type ChannelBalance struct {
+	ID              string `json:"id"`
+	UpstreamBalance *int64 `json:"upstream_balance"`
 }
 
 func (s *ChannelService) List(ctx context.Context) ([]ChannelView, error) {
@@ -72,7 +78,6 @@ func (s *ChannelService) List(ctx context.Context) ([]ChannelView, error) {
 	}
 	fails, _ := s.events.FailedByAccount(ctx)
 	out := make([]ChannelView, len(items))
-	var wg sync.WaitGroup
 	for i, ch := range items {
 		out[i] = ChannelView{
 			ID:           ch.ID,
@@ -103,17 +108,50 @@ func (s *ChannelService) List(ctx context.Context) ([]ChannelView, error) {
 			}
 			out[i].Models = names
 		}
-		if key := s.decrypt(ch.APIKeyEnc); key != "" {
-			wg.Add(1)
-			go func(i int, ch model.Channel, key string) {
-				defer wg.Done()
-				bctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-				defer cancel()
-				if bal, err := s.up.Balance(bctx, ch.BaseURL, key); err == nil {
-					out[i].UpstreamBalance = bal
-				}
-			}(i, ch, key)
+	}
+	return out, nil
+}
+
+const (
+	channelBalanceParallelism  = 4
+	channelBalanceProbeTimeout = 5 * time.Second
+	channelBalancesTimeout     = 10 * time.Second
+)
+
+// ListBalances probes every channel's upstream balance with global parallelism
+// capped at 4 and a total 10s budget. Failures stay null so the UI shows "-".
+func (s *ChannelService) ListBalances(ctx context.Context) ([]ChannelBalance, error) {
+	items, err := s.channels.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, channelBalancesTimeout)
+	defer cancel()
+	out := make([]ChannelBalance, len(items))
+	sem := make(chan struct{}, channelBalanceParallelism)
+	var wg sync.WaitGroup
+	for i, ch := range items {
+		out[i].ID = ch.ID
+		key := s.decrypt(ch.APIKeyEnc)
+		if key == "" {
+			continue
 		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return out, nil
+		}
+		wg.Add(1)
+		go func(i int, ch model.Channel, key string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			pctx, pcancel := context.WithTimeout(ctx, channelBalanceProbeTimeout)
+			defer pcancel()
+			if bal, berr := s.up.Balance(pctx, ch.BaseURL, key); berr == nil && bal != nil {
+				out[i].UpstreamBalance = bal
+			}
+		}(i, ch, key)
 	}
 	wg.Wait()
 	return out, nil
@@ -131,9 +169,13 @@ type SaveChannelDto struct {
 	Weight      int    `json:"weight"`
 }
 
-// Save upserts a channel then auto-syncs its upstream models (same semantics
-// as vivid: upstream /v1/models is the truth). The returned warning is a
-// non-fatal sync message — "" means fully synced.
+// Save upserts a channel. When the connection itself changes (new channel,
+// new key or new base URL) the upstream catalog must load successfully first —
+// a broken connection is never persisted. The catalog is applied in the same
+// transaction as the channel row (vivid parity: atomic save + model sync).
+// Edits that touch only name / enabled / concurrency / weight skip the upstream
+// call and leave bindings untouched. The returned warning carries non-fatal
+// catalog notes ("upstream removed models", skipped invalid specs).
 func (s *ChannelService) Save(ctx context.Context, d SaveChannelDto) (*model.Channel, string, error) {
 	name := strings.TrimSpace(d.Name)
 	base := strings.TrimRight(strings.TrimSpace(d.BaseURL), "/")
@@ -146,69 +188,132 @@ func (s *ChannelService) Save(ctx context.Context, d SaveChannelDto) (*model.Cha
 	if d.Concurrency < 0 || d.Concurrency > math.MaxInt32 {
 		return nil, "", errors.New("并发数需在 0-2147483647 之间（0 = 不限制）")
 	}
+	if d.Weight < 0 || d.Weight > 100 {
+		return nil, "", errors.New("配比需在 1-100 之间")
+	}
 	weight := d.Weight
 	if weight < 1 {
 		weight = 1
 	}
-	if d.ID == "" {
-		if strings.TrimSpace(d.APIKey) == "" {
+	apiKey := strings.TrimSpace(d.APIKey)
+	newKey := apiKey != "" && !strings.Contains(apiKey, "•") && !strings.Contains(apiKey, "*")
+	creating := strings.TrimSpace(d.ID) == ""
+	id := strings.TrimSpace(d.ID)
+	var before *model.Channel
+	var err error
+	if creating {
+		if !newKey {
 			return nil, "", errors.New("api_key required")
 		}
-		enc, err := s.encrypt(d.APIKey)
+		id = "ch-" + randomUpper(10)
+	} else {
+		before, err = s.channels.Get(ctx, id)
 		if err != nil {
 			return nil, "", err
 		}
-		ch := &model.Channel{
-			ID:          "ch-" + randomUpper(10),
-			Name:        name,
-			BaseURL:     base,
-			APIKeyEnc:   enc,
-			Enabled:     d.Enabled,
-			Concurrency: d.Concurrency,
-			Weight:      weight,
-		}
-		if ch.Name == "" {
-			ch.Name = base
-		}
-		if err := s.channels.Create(ctx, ch); err != nil {
-			return nil, "", err
-		}
-		return ch, syncWarn(s.syncChannelModels(ctx, ch.ID)), nil
 	}
-	patch := map[string]any{
-		"name":        name,
-		"base_url":    base,
-		"enabled":     d.Enabled,
-		"concurrency": d.Concurrency,
-		"weight":      weight,
+	if name == "" {
+		name = base
 	}
-	if key := strings.TrimSpace(d.APIKey); key != "" && !strings.Contains(key, "•") && !strings.Contains(key, "*") {
-		enc, err := s.encrypt(key)
+
+	// Fetch the candidate connection outside the transaction so a slow upstream
+	// never holds the row lock.
+	var catalog *channelModelCatalog
+	if creating || newKey || base != beforeBase(before) {
+		key := apiKey
+		if !newKey && before != nil {
+			key = s.decrypt(before.APIKeyEnc)
+		}
+		catalog, err = s.fetchChannelCatalog(ctx, base, key)
+		if err != nil {
+			return nil, "", errors.New("上游请求失败")
+		}
+		if !creating && len(catalog.skipped) > 0 {
+			// An old connection's tolerances do not prove the new one is usable.
+			return nil, "", errors.New("上游请求失败")
+		}
+	}
+
+	ciphertext := ""
+	if newKey {
+		ciphertext, err = s.encrypt(apiKey)
 		if err != nil {
 			return nil, "", err
 		}
-		patch["api_key_enc"] = enc
 	}
-	ch, err := s.channels.Update(ctx, d.ID, patch)
+
+	var row *model.Channel
+	var warn string
+	err = s.channels.Transaction(ctx, func(tx *gorm.DB) error {
+		chRepo := repo.NewChannelRepository(tx)
+		modelRepo := repo.NewModelRepository(tx)
+		var terr error
+		if creating {
+			row = &model.Channel{
+				ID:          id,
+				Name:        name,
+				BaseURL:     base,
+				APIKeyEnc:   ciphertext,
+				Enabled:     d.Enabled,
+				Concurrency: d.Concurrency,
+				Weight:      weight,
+			}
+			terr = chRepo.Create(ctx, row)
+		} else {
+			current, gerr := chRepo.GetForUpdate(ctx, id)
+			if gerr != nil {
+				return gerr
+			}
+			if err := channelConnectionChanged(before, current); err != nil {
+				return err
+			}
+			patch := map[string]any{
+				"name":        name,
+				"base_url":    base,
+				"enabled":     d.Enabled,
+				"concurrency": d.Concurrency,
+				"weight":      weight,
+			}
+			if newKey {
+				patch["api_key_enc"] = ciphertext
+			}
+			row, terr = chRepo.Update(ctx, id, patch)
+		}
+		if terr != nil {
+			return terr
+		}
+		if catalog != nil {
+			warn, terr = s.applyChannelCatalog(ctx, chRepo, modelRepo, row.ID, catalog)
+		}
+		return terr
+	})
 	if err != nil {
 		return nil, "", err
 	}
-	return ch, syncWarn(s.syncChannelModels(ctx, d.ID)), nil
+	return row, warn, nil
 }
 
-// syncWarn folds the sync error into the save-path warning (vivid parity: a
-// failed upstream fetch degrades to a non-fatal warning instead of blocking
-// the channel save).
-func syncWarn(warn string, err error) string {
-	if err != nil {
-		return err.Error()
+func beforeBase(ch *model.Channel) string {
+	if ch == nil {
+		return ""
 	}
-	return warn
+	return ch.BaseURL
+}
+
+// channelConnectionChanged compares the connection snapshot loaded before the
+// upstream fetch with the row under lock — a concurrent key/base edit must not
+// commit a catalog fetched from the old connection.
+func channelConnectionChanged(before, current *model.Channel) error {
+	if before == nil || current == nil ||
+		before.BaseURL != current.BaseURL || before.APIKeyEnc != current.APIKeyEnc {
+		return errors.New("渠道连接已变更，请重试")
+	}
+	return nil
 }
 
 // SyncModels manually triggers a full upstream-model sync for a saved channel
-// (same truth semantics as the save path). Unlike Save, an unreachable upstream
-// or empty model list is a hard error, not a warning.
+// (same truth semantics as the save path). An unreachable upstream or empty
+// model list is a hard error.
 func (s *ChannelService) SyncModels(ctx context.Context, channelID string) (string, error) {
 	if _, err := s.channels.Get(ctx, strings.TrimSpace(channelID)); err != nil {
 		return "", err
@@ -223,73 +328,138 @@ func (s *ChannelService) SyncModels(ctx context.Context, channelID string) (stri
 	return "已同步上游模型", nil
 }
 
-// syncChannelModels runs after Save: upstream /v1/models is the truth — every
-// sellable upstream model is upserted locally (alias = upstream id) and bound;
-// bindings on this channel not in the upstream list are removed, and orphan
-// local models are deleted. An unreachable upstream or empty list is an error
-// (the save path degrades it to a warning); warn carries non-fatal skips.
+// syncChannelModels full-syncs a saved channel: upstream /v1/models is the
+// truth, bindings on this channel that disappeared are unlinked, but local
+// models/specs/prices are never deleted (vivid parity).
 func (s *ChannelService) syncChannelModels(ctx context.Context, channelID string) (string, error) {
 	ch, err := s.channels.Get(ctx, channelID)
 	if err != nil {
-		return "", fmt.Errorf("模型同步失败：%w", err)
+		return "", err
 	}
 	key := s.decrypt(ch.APIKeyEnc)
 	if key == "" {
-		return "", errors.New("模型同步失败：无法解密上游密钥")
+		return "", errors.New("无法解密上游密钥")
 	}
+	catalog, err := s.fetchChannelCatalog(ctx, ch.BaseURL, key)
+	if err != nil {
+		return "", err
+	}
+	var warn string
+	err = s.channels.Transaction(ctx, func(tx *gorm.DB) error {
+		chRepo := repo.NewChannelRepository(tx)
+		current, gerr := chRepo.GetForUpdate(ctx, channelID)
+		if gerr != nil {
+			return gerr
+		}
+		if err := channelConnectionChanged(ch, current); err != nil {
+			return err
+		}
+		warn, gerr = s.applyChannelCatalog(ctx, chRepo, repo.NewModelRepository(tx), channelID, catalog)
+		return gerr
+	})
+	return warn, err
+}
+
+// channelModelCatalog is one upstream /v1/models snapshot. listed includes
+// every upstream id (even rows whose spec is invalid); specs/previews contain
+// only usable rows; skipped carries human-readable invalid entries.
+type channelModelCatalog struct {
+	listed  map[string]bool
+	models  []upstream.RemoteModel
+	specs   []ChannelModelSpec
+	skipped []string
+}
+
+func (s *ChannelService) fetchChannelCatalog(ctx context.Context, base, key string) (*channelModelCatalog, error) {
 	fctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	models, err := s.up.Models(fctx, ch.BaseURL, key)
+	models, err := s.up.Models(fctx, base, key)
 	if err != nil {
-		return "", fmt.Errorf("模型同步失败：%w", err)
+		return nil, err
 	}
+	return normalizeChannelCatalog(models)
+}
+
+func normalizeChannelCatalog(models []upstream.RemoteModel) (*channelModelCatalog, error) {
 	if len(models) == 0 {
-		return "", errors.New("上游未返回任何模型，已跳过同步")
+		return nil, errors.New("上游未返回任何模型")
 	}
-	specs := make([]ChannelModelSpec, 0, len(models))
-	upstreamIDs := make([]string, 0, len(models))
-	var skipped []string
+	catalog := &channelModelCatalog{listed: make(map[string]bool, len(models))}
 	for _, m := range models {
+		id := strings.TrimSpace(m.ID)
+		if id == "" || len(id) > 64 || strings.ContainsRune(id, '\x00') || catalog.listed[id] {
+			return nil, errors.New("上游模型标识无效或重复")
+		}
+		catalog.listed[id] = true
+		m.ID = id
 		spec, serr := normalizeRemoteModel(m)
 		if serr != nil {
-			skipped = append(skipped, m.ID+"："+serr.Error())
+			catalog.skipped = append(catalog.skipped, id+"："+serr.Error())
+			continue
+		}
+		catalog.models = append(catalog.models, m)
+		catalog.specs = append(catalog.specs, spec)
+	}
+	if len(catalog.specs) == 0 {
+		return nil, fmt.Errorf("上游模型均规格异常，已跳过同步：%s", strings.Join(catalog.skipped, "；"))
+	}
+	return catalog, nil
+}
+
+// applyChannelCatalog upserts every upstream model and rebinds them to the
+// channel. Existing local aliases win over the upstream id: a binding whose
+// local model differs from the upstream id keeps that local name (vivid's
+// applyCatalog semantics). Must run inside the channel's row-lock transaction.
+func (s *ChannelService) applyChannelCatalog(ctx context.Context, chRepo *repo.ChannelRepository, modelRepo *repo.ModelRepository, channelID string, catalog *channelModelCatalog) (string, error) {
+	bindings, err := chRepo.Bindings(ctx, channelID)
+	if err != nil {
+		return "", fmt.Errorf("channel: load bindings for sync: %w", err)
+	}
+	aliases := make(map[string][]string, len(bindings))
+	byCode := make(map[string]string, len(bindings))
+	stale := make([]string, 0)
+	for _, b := range bindings {
+		upstreamID := b.UpstreamModel
+		if upstreamID == "" {
+			upstreamID = b.ModelID // legacy rows
+		}
+		aliases[upstreamID] = append(aliases[upstreamID], b.ModelID)
+		byCode[b.ModelID] = upstreamID
+		if !catalog.listed[upstreamID] {
+			stale = append(stale, b.ModelID)
+		}
+	}
+	specs := make([]ChannelModelSpec, 0, len(catalog.specs))
+	skipped := slices.Clone(catalog.skipped)
+	for _, spec := range catalog.specs {
+		if codes := aliases[spec.ID]; len(codes) > 0 {
+			for _, code := range codes {
+				bound := spec
+				if code != spec.ID {
+					bound.Alias = code
+				}
+				specs = append(specs, bound)
+			}
+			continue
+		}
+		if occupied, ok := byCode[spec.ID]; ok && occupied != spec.ID {
+			skipped = append(skipped, spec.ID+"：本地模型名已被其他上游模型使用")
 			continue
 		}
 		specs = append(specs, spec)
-		upstreamIDs = append(upstreamIDs, spec.ID)
 	}
-	if len(upstreamIDs) == 0 {
-		return "", fmt.Errorf("上游模型均规格异常，已跳过同步：%s", strings.Join(skipped, "；"))
+	if _, _, err := linkModelSpecs(ctx, chRepo, modelRepo, channelID, specs); err != nil {
+		return "", err
 	}
-	// 同步前记录将被解绑的模型，用于同步结果提示（上游已移除，不再静默消失）。
-	upstreamSet := make(map[string]bool, len(upstreamIDs))
-	for _, id := range upstreamIDs {
-		upstreamSet[id] = true
+	upstreamIDs := make([]string, 0, len(catalog.listed))
+	for id := range catalog.listed {
+		upstreamIDs = append(upstreamIDs, id)
 	}
-	stale := make([]string, 0)
-	if bound, berr := s.channels.UpstreamModelMap(ctx, channelID); berr == nil {
-		for localID, upID := range bound {
-			effective := upID
-			if effective == "" {
-				effective = localID
-			}
-			if !upstreamSet[effective] {
-				stale = append(stale, localID)
-			}
-		}
+	if err := chRepo.UnbindExcept(ctx, channelID, upstreamIDs); err != nil {
+		return "", fmt.Errorf("channel: unlink unavailable models: %w", err)
 	}
 	slices.Sort(stale)
-	if _, err := s.ImportModels(ctx, channelID, specs, nil); err != nil {
-		return "", fmt.Errorf("模型同步失败：%w", err)
-	}
-	if err := s.channels.UnbindExcept(ctx, channelID, upstreamIDs); err != nil {
-		return "", fmt.Errorf("模型同步失败：%w", err)
-	}
-	if orphans, oerr := s.channels.OrphanModelIDs(ctx); oerr == nil {
-		for _, mid := range orphans {
-			_, _ = s.models.Delete(ctx, mid)
-		}
-	}
+	slices.Sort(skipped)
 	notes := make([]string, 0, 2)
 	if len(stale) > 0 {
 		notes = append(notes, fmt.Sprintf("上游已移除模型：%s", strings.Join(stale, "、")))
@@ -341,7 +511,13 @@ func validateSpecBasics(spec *ChannelModelSpec) error {
 		return err
 	}
 	if len(qualities) == 0 {
-		return errors.New("模型没有清晰度档位")
+		if spec.Kind != "text" {
+			return errors.New("模型没有清晰度档位")
+		}
+		// V1 text models do not expose internal pricing tiers; the local side
+		// still needs one per-call placeholder tier (vivid parity).
+		qualities = []string{"按次"}
+		spec.defaultTextTier = true
 	}
 	spec.Qualities = qualities
 	for _, v := range []struct {
@@ -423,29 +599,33 @@ func derefInt64(p *int64) int64 {
 	return *p
 }
 
-// Delete removes a channel, its bindings, and any local model that ends up
-// bound to no channel at all (same semantics as vivid).
+// ErrChannelBusy rejects deleting a channel that still has in-flight jobs.
+var ErrChannelBusy = errors.New("渠道仍有运行中的任务，暂不能删除")
+
+// Delete removes a channel and its bindings only. Models that lose their last
+// channel simply stop being sellable; their specs and pricing stay so a later
+// re-import revives them (vivid parity). A channel with running jobs is kept.
 func (s *ChannelService) Delete(ctx context.Context, id string) error {
-	modelIDs, _ := s.channels.ModelIDsByChannel(ctx, id)
-	if err := s.channels.DeleteBindingsByChannel(ctx, id); err != nil {
-		return err
+	if s.conc.Count(ctx, "conc:c:"+id) > 0 {
+		return ErrChannelBusy
 	}
-	res := 0
-	if n, err := s.channels.Delete(ctx, id); err != nil {
-		return err
-	} else {
-		res = int(n)
-	}
-	if res == 0 {
-		return gorm.ErrRecordNotFound
-	}
-	for _, mid := range modelIDs {
-		rest, _ := s.channels.ChannelIDsByModel(ctx, mid)
-		if len(rest) == 0 {
-			_, _ = s.models.Delete(ctx, mid)
+	return s.channels.Transaction(ctx, func(tx *gorm.DB) error {
+		chRepo := repo.NewChannelRepository(tx)
+		if _, err := chRepo.GetForUpdate(ctx, id); err != nil {
+			return err
 		}
-	}
-	return nil
+		if err := chRepo.DeleteBindingsByChannel(ctx, id); err != nil {
+			return err
+		}
+		n, err := chRepo.Delete(ctx, id)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
 }
 
 // FetchModelsDto resolves credentials for a model fetch: Id uses the stored
@@ -457,52 +637,51 @@ type FetchModelsDto struct {
 }
 
 // FetchModels lists the upstream's sellable models; when a saved channel id is
-// given, items already bound to that channel are flagged Bound so the admin UI
-// can render them as a bound/unbound toggle.
+// given, items already bound to that channel are flagged Bound (with the local
+// alias echoed back) and bindings the upstream dropped are returned as Missing
+// rows for the cleanup section.
 func (s *ChannelService) FetchModels(ctx context.Context, d FetchModelsDto) ([]upstream.RemoteModel, error) {
 	base, key, err := s.resolveCreds(ctx, d.ID, d.BaseURL, d.APIKey)
 	if err != nil {
 		return nil, err
 	}
-	items, err := s.up.Models(ctx, base, key)
+	catalog, err := s.fetchChannelCatalog(ctx, base, key)
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(d.ID) != "" && len(items) > 0 {
-		upstreamSet := make(map[string]struct{}, len(items))
-		for _, m := range items {
-			upstreamSet[m.ID] = struct{}{}
+	items := append([]upstream.RemoteModel(nil), catalog.models...)
+	if strings.TrimSpace(d.ID) == "" {
+		return items, nil
+	}
+	bindings, err := s.channels.Bindings(ctx, d.ID)
+	if err != nil {
+		return nil, err
+	}
+	for _, b := range bindings {
+		upstreamID := b.UpstreamModel
+		if upstreamID == "" {
+			upstreamID = b.ModelID // legacy rows
 		}
-		if bound, berr := s.channels.UpstreamModelMap(ctx, d.ID); berr == nil && len(bound) > 0 {
-			// bound 是 localID→upstream_model；生效上游标识为 upstream_model 空时
-			// 回退 localID（与 UnbindExcept 的 COALESCE 同口径）。
-			boundEffective := make(map[string]string, len(bound))
-			for localID, upID := range bound {
-				effective := upID
-				if effective == "" {
-					effective = localID
-				}
-				boundEffective[effective] = localID
-			}
+		if catalog.listed[upstreamID] {
 			for i := range items {
-				if _, ok := boundEffective[items[i].ID]; ok {
-					items[i].Bound = true
-				}
-			}
-			// 本渠道已绑定、但上游已不再提供：随列表返回 missing 项，前端单列
-			// 「上游已移除」区勾选清理（vivid parity）。上游空清单已在上方拦截，
-			// 不会把整批绑定误判为移除。
-			for effective, localID := range boundEffective {
-				if _, ok := upstreamSet[effective]; ok {
+				if items[i].ID != upstreamID {
 					continue
 				}
-				m, gerr := s.models.GetAny(ctx, localID)
-				if gerr != nil || m == nil {
-					continue
+				items[i].Bound = true
+				if b.ModelID != upstreamID && items[i].Alias == "" {
+					items[i].Alias = b.ModelID
 				}
-				items = append(items, missingRemoteModel(m, effective))
+				break
 			}
+			continue
 		}
+		// Bound locally but no longer offered upstream: keep it visible so the
+		// admin can confirm unlinking instead of silently losing the binding.
+		m, gerr := s.models.GetAny(ctx, b.ModelID)
+		if gerr != nil || m == nil {
+			continue
+		}
+		items = append(items, missingRemoteModel(m, upstreamID))
 	}
 	return items, nil
 }
@@ -577,6 +756,9 @@ type ChannelModelSpec struct {
 	RefAudios       int64                    `json:"refAudios"`
 	RefVideoSeconds int64                    `json:"refVideoSeconds,omitempty"`
 	RefAudioSeconds int64                    `json:"refAudioSeconds,omitempty"`
+	// defaultTextTier marks a text model whose upstream omitted quality tiers;
+	// the local placeholder tier must not overwrite an admin's single tier.
+	defaultTextTier bool
 }
 
 func (s *ChannelService) resolveCreds(ctx context.Context, id, base, key string) (string, string, error) {
@@ -594,21 +776,19 @@ func (s *ChannelService) resolveCreds(ctx context.Context, id, base, key string)
 	return base, strings.TrimSpace(key), nil
 }
 
-// ImportResult tallies what one import pass did: models created / spec-updated,
-// bindings removed because the upstream dropped the model, and orphan local
-// models soft-deleted afterwards.
+// ImportResult tallies what one import pass did: models created / spec-updated
+// and bindings removed because the upstream dropped the model.
 type ImportResult struct {
 	Created int
 	Updated int
 	Removed int
-	Cleaned int
 }
 
 // ImportModels creates/updates local model rows for the ticked specs and binds
-// them to the channel; removeMissing 中的上游标识同步解绑，失去全部渠道的模型
-// 软删（vivid 同款）。Pricing stays whatever the local row already has
-// (empty for new rows — admin prices them in 模型管理). An existing row whose
-// spec already matches the upstream is neither counted nor rewritten.
+// them to the channel. The preview can be stale, so the upstream catalog is
+// re-read first and the imported spec always comes from that fresh snapshot
+// (the client only chooses upstream ids and local aliases). Missing bindings
+// are unlinked but never delete local models/specs/prices (vivid parity).
 func (s *ChannelService) ImportModels(ctx context.Context, channelID string, specs []ChannelModelSpec, removeMissing []string) (ImportResult, error) {
 	var res ImportResult
 	ch, err := s.channels.Get(ctx, channelID)
@@ -622,8 +802,9 @@ func (s *ChannelService) ImportModels(ctx context.Context, channelID string, spe
 	if err != nil {
 		return res, err
 	}
-	seenAliases := make(map[string]string, len(specs)) // localID → 上游 id，别名冲突当场拒绝
+	selected := make([]ChannelModelSpec, 0, len(specs))
 	selectedUpstream := make(map[string]bool, len(specs))
+	seenAliases := make(map[string]string, len(specs)) // localID → 上游 id
 	for _, spec := range specs {
 		if verr := validateSpecBasics(&spec); verr != nil {
 			return res, fmt.Errorf("模型 %s：%w", strings.TrimSpace(spec.ID), verr)
@@ -648,17 +829,90 @@ func (s *ChannelService) ImportModels(ctx context.Context, channelID string, spe
 		}
 		seenAliases[localID] = upID
 		selectedUpstream[upID] = true
+		spec.Alias = alias
+		selected = append(selected, spec)
+	}
+	// The preview may be stale; validate the selection and use current specs.
+	key := s.decrypt(ch.APIKeyEnc)
+	if key == "" {
+		return res, errors.New("无法解密上游密钥")
+	}
+	catalog, err := s.fetchChannelCatalog(ctx, ch.BaseURL, key)
+	if err != nil {
+		return res, err
+	}
+	removeMissing = slices.DeleteFunc(removeMissing, func(upstreamID string) bool {
+		return selectedUpstream[upstreamID]
+	})
+	removeMissing = slices.DeleteFunc(removeMissing, func(upstreamID string) bool {
+		return catalog.listed[upstreamID]
+	})
+	byUpstream := make(map[string]ChannelModelSpec, len(catalog.specs))
+	for _, spec := range catalog.specs {
+		byUpstream[spec.ID] = spec
+	}
+	for i, sel := range selected {
+		current, ok := byUpstream[sel.ID]
+		if !ok {
+			return res, errors.New("上游模型已变更，请重新拉取")
+		}
+		current.Alias = sel.Alias
+		selected[i] = current
+	}
+
+	err = s.channels.Transaction(ctx, func(tx *gorm.DB) error {
+		chRepo := repo.NewChannelRepository(tx)
+		modelRepo := repo.NewModelRepository(tx)
+		current, gerr := chRepo.GetForUpdate(ctx, channelID)
+		if gerr != nil {
+			return gerr
+		}
+		if err := channelConnectionChanged(ch, current); err != nil {
+			return err
+		}
+		created, updated, lerr := linkModelSpecs(ctx, chRepo, modelRepo, channelID, selected)
+		if lerr != nil {
+			return lerr
+		}
+		res.Created, res.Updated = created, updated
+		for _, upstreamID := range removeMissing {
+			n, derr := chRepo.UnbindByUpstream(ctx, channelID, upstreamID)
+			if derr != nil {
+				return fmt.Errorf("channel: unlink model %s failed: %w", upstreamID, derr)
+			}
+			res.Removed += int(n)
+		}
+		return nil
+	})
+	return res, err
+}
+
+// linkModelSpecs upserts each selected model (spec follows the upstream) and
+// rebinds it to the channel. Soft-deleted rows are revived with their counters
+// and pricing intact. Must run inside a transaction.
+func linkModelSpecs(ctx context.Context, chRepo *repo.ChannelRepository, modelRepo *repo.ModelRepository, channelID string, specs []ChannelModelSpec) (created, updated int, err error) {
+	for _, spec := range specs {
+		localID := strings.TrimSpace(spec.Alias)
+		if localID == "" {
+			localID = spec.ID
+		}
 		// GetAny: 软删行也纳入——重导同一模型时复活原行，计数/定价不丢。
-		existing, gerr := s.models.GetAny(ctx, localID)
+		existing, gerr := modelRepo.GetAny(ctx, localID)
 		if gerr != nil && !errors.Is(gerr, gorm.ErrRecordNotFound) {
-			existing = nil
+			return 0, 0, fmt.Errorf("model %s: %w", localID, gerr)
 		}
 		if existing != nil && existing.Type != "" && spec.Kind != "" && existing.Type != spec.Kind {
-			return res, fmt.Errorf("模型 %s 已存在且类型不同（%s）", localID, existing.Type)
+			return 0, 0, fmt.Errorf("模型 %s 已存在且类型不同（%s）", localID, existing.Type)
 		}
 		var local *model.ModelConfig
 		if existing != nil && existing.ID == localID {
 			local = existing
+			if spec.defaultTextTier {
+				// The upstream omitted the tier name, not the local pricing tier.
+				if tiers := repo.JSONStrings(local.Resolutions); len(tiers) == 1 {
+					spec.Qualities = tiers
+				}
+			}
 		}
 		switch {
 		case local == nil:
@@ -673,49 +927,26 @@ func (s *ChannelService) ImportModels(ctx context.Context, channelID string, spe
 				CreatedAt: time.Now(),
 			}
 			applySpec(local, patch)
-			if err := s.models.Create(ctx, local); err != nil {
-				return res, fmt.Errorf("model %s: %w", localID, err)
+			if err := modelRepo.Create(ctx, local); err != nil {
+				return 0, 0, fmt.Errorf("model %s: %w", localID, err)
 			}
-			res.Created++
+			created++
 		case local.DeletedAt.Valid || !modelSpecUnchanged(local, spec):
 			// 规格有变化（或软删行复活）才算“更新”；原样重导不打扰定价行。
 			patch := modelPatchFromSpec(spec, local)
 			if local.DeletedAt.Valid {
 				patch["deleted_at"] = nil // revive
 			}
-			if _, err := s.models.UpdateAny(ctx, localID, patch); err != nil {
-				return res, fmt.Errorf("model %s: %w", localID, err)
+			if _, err := modelRepo.UpdateAny(ctx, localID, patch); err != nil {
+				return 0, 0, fmt.Errorf("model %s: %w", localID, err)
 			}
-			res.Updated++
+			updated++
 		}
-		if err := s.channels.Bind(ctx, ch.ID, localID, upID); err != nil {
-			return res, err
+		if err := chRepo.Bind(ctx, channelID, localID, spec.ID); err != nil {
+			return 0, 0, err
 		}
 	}
-	// 同一上游标识既被勾选导入又在清理列表时以导入为准，避免刚绑定就被解绑。
-	removeMissing = slices.DeleteFunc(removeMissing, func(upstreamID string) bool {
-		return selectedUpstream[upstreamID]
-	})
-	for _, upstreamID := range removeMissing {
-		n, derr := s.channels.UnbindByUpstream(ctx, ch.ID, upstreamID)
-		if derr != nil {
-			return res, fmt.Errorf("channel: unlink model %s failed: %w", upstreamID, derr)
-		}
-		res.Removed += int(n)
-	}
-	// 顺手清掉无渠道模型（vivid 同款）：这类模型无法派单，只会在前台露出一个
-	// 下单必失败的入口。软删保留历史计数与定价，重导即复活。
-	orphans, oerr := s.channels.OrphanModelIDs(ctx)
-	if oerr != nil {
-		return res, fmt.Errorf("channel: orphan scan failed: %w", oerr)
-	}
-	for _, mid := range orphans {
-		if _, derr := s.models.Delete(ctx, mid); derr != nil {
-			return res, fmt.Errorf("channel: delete orphan model %s failed: %w", mid, derr)
-		}
-		res.Cleaned++
-	}
-	return res, nil
+	return created, updated, nil
 }
 
 // normalizeRemoveMissing 清理列表去空去重 + 长度校验；空数组 = 本次不清理。
@@ -743,10 +974,10 @@ func normalizeRemoveMissing(in []string) ([]string, error) {
 }
 
 // ImportSummary renders the post-import result line (vivid parity):
-// "新增 N 个模型、更新 M 个模型、移除 K 个上游已移除模型、清理 J 个无渠道模型"，
+// "新增 N 个模型、更新 M 个模型、移除 K 个上游已移除模型"，
 // all-unchanged → "所有模型均已是最新版本".
 func ImportSummary(res ImportResult) string {
-	parts := make([]string, 0, 4)
+	parts := make([]string, 0, 3)
 	if res.Created > 0 {
 		parts = append(parts, fmt.Sprintf("新增 %d 个模型", res.Created))
 	}
@@ -755,10 +986,6 @@ func ImportSummary(res ImportResult) string {
 	}
 	if res.Removed > 0 {
 		parts = append(parts, fmt.Sprintf("移除 %d 个上游已移除模型", res.Removed))
-	}
-	// Cleaned 含刚解绑的模型；扣除后才是原本就无渠道的存量脏数据。
-	if extra := res.Cleaned - res.Removed; extra > 0 {
-		parts = append(parts, fmt.Sprintf("清理 %d 个无渠道模型", extra))
 	}
 	if len(parts) == 0 {
 		return "所有模型均已是最新版本"

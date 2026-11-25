@@ -31,6 +31,17 @@ func (h *ChannelAdminHandler) List(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": data})
 }
 
+// ListBalances probes upstream balances separately from the channel list so a
+// slow/unreachable upstream cannot delay the list (vivid parity).
+func (h *ChannelAdminHandler) ListBalances(c *gin.Context) {
+	data, err := h.channels.ListBalances(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"detail": "failed to load channel balances"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": data})
+}
+
 func (h *ChannelAdminHandler) Save(c *gin.Context) {
 	var body service.SaveChannelDto
 	if err := c.ShouldBindJSON(&body); err != nil {
@@ -59,11 +70,14 @@ func (h *ChannelAdminHandler) Delete(c *gin.Context) {
 		return
 	}
 	if err := h.channels.Delete(c.Request.Context(), body.ID); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"detail": "channel not found"})
-			return
+		case errors.Is(err, service.ErrChannelBusy):
+			c.JSON(http.StatusBadRequest, gin.H{"detail": err.Error()})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": err.Error()})
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"detail": err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
@@ -89,8 +103,7 @@ func (h *ChannelAdminHandler) FetchModels(c *gin.Context) {
 }
 
 // SyncModels manually re-runs the full upstream model sync on a saved channel
-// (new models bound, disappeared ones unbound, orphans deleted). Fetch
-// failures are errors here — unlike the save path which degrades to a warning.
+// (new models bound, disappeared ones unbound; local models/prices retained).
 func (h *ChannelAdminHandler) SyncModels(c *gin.Context) {
 	var body struct {
 		ID string `json:"id"`
@@ -132,8 +145,9 @@ func (h *ChannelAdminHandler) ImportModels(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true, "message": service.ImportSummary(res)})
 }
 
-// writeUpstreamErr translates upstream-protocol errors into sensible admin
-// responses (auth → 400 with the upstream's message, temporary → 502).
+// writeUpstreamErr translates channel/upstream errors into sensible admin
+// responses: auth / validation errors are 400, transient upstream failures are
+// 502, and a missing channel is 404.
 func writeUpstreamErr(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, upstream.ErrAuth):
@@ -142,7 +156,11 @@ func writeUpstreamErr(c *gin.Context, err error) {
 		c.JSON(http.StatusBadRequest, gin.H{"detail": err.Error()})
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"detail": "channel not found"})
-	default:
+	case errors.Is(err, upstream.ErrRetryable):
 		c.JSON(http.StatusBadGateway, gin.H{"detail": "上游请求失败：" + err.Error()})
+	default:
+		// Business/validation errors from the channel service (stale preview,
+		// changed connection, invalid spec, ...) are caller-fixable.
+		c.JSON(http.StatusBadRequest, gin.H{"detail": err.Error()})
 	}
 }
