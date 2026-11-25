@@ -346,6 +346,7 @@ async function copy(text) {
         <p><strong class="text-white/90">断流重连</strong>:流意外断开时,只带 <code class="text-white/85 font-mono">jobId</code> 重发同一请求即可重连续等 —— 不会重复创建任务、不重复扣费;已完成直接回终态帧。</p>
         <p><strong class="text-white/90">产物 URL</strong>:<code class="text-white/85 font-mono">result</code> 是只读预签名 URL(30 分钟),过期即焚,请及时下载转存。任务类型即文件类型。</p>
         <p><strong class="text-white/90">计费(预扣)</strong>:生成<strong class="text-white/90">前</strong>按上表价格从你的 Key 账号预扣积分;终态 <code class="text-white/85 font-mono">failed</code> 时 <code class="text-white/85 font-mono">refunded:true</code>,预扣积分自动退回 —— 失败不扣费。</p>
+        <p><strong class="text-white/90">错误文案</strong>:<code class="text-white/85 font-mono">/v1</code> 的 HTTP 错误与失败帧 <code class="text-white/85 font-mono">error</code> 固定返回英文,不受界面语言影响;结构为 <code class="text-white/85 font-mono">{"error":{"code":"4001","message":"..."}}</code>。</p>
         <div class="pt-2 grid sm:grid-cols-2 gap-2 text-xs">
           <div class="flex items-center gap-2"><span class="badge-err">4001</span> 参数/业务拒绝:模型不可用、quality 不在白名单、refs 超限等</div>
           <div class="flex items-center gap-2"><span class="badge-err">4002</span> 积分不足,请先充值</div>

@@ -28,6 +28,7 @@ import (
 var (
 	ErrMissingAPIKey     = errors.New("missing api key")
 	ErrInvalidAPIKey     = errors.New("invalid api key")
+	ErrInactiveAPIKey    = errors.New("inactive api key")
 	ErrUnknownModel      = errors.New("unknown model")
 	ErrUnsupportedParams = errors.New("unsupported or unpriced parameters for this model")
 	ErrBannedPrompt      = errors.New("prompt contains banned content")
@@ -185,6 +186,9 @@ func (r *InflightRegistry) Cancel(eventID string) bool {
 type APIPrincipal struct {
 	User      *model.User
 	TokenType string
+	// KeyHash is the hash of the presented API key. Long-lived /v1 streams
+	// re-check it so a key revoked mid-job cannot keep reading snapshots.
+	KeyHash string
 }
 
 type V1ImageRequest struct {
@@ -309,7 +313,8 @@ func (s *V1Service) Authenticate(ctx context.Context, authHeader string) (*APIPr
 	if token == "" {
 		return nil, ErrMissingAPIKey
 	}
-	user, err := s.users.GetByAPIKeyHash(ctx, HashAPIKey(token))
+	keyHash := HashAPIKey(token)
+	user, err := s.users.GetByAPIKeyHash(ctx, keyHash)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrInvalidAPIKey
@@ -317,13 +322,31 @@ func (s *V1Service) Authenticate(ctx context.Context, authHeader string) (*APIPr
 		return nil, err
 	}
 	if user.Status != "active" {
-		return nil, ErrInvalidAPIKey
+		return nil, ErrInactiveAPIKey
 	}
-	_ = s.users.TouchAPIKeyUsage(ctx, HashAPIKey(token))
+	_ = s.users.TouchAPIKeyUsage(ctx, keyHash)
 	return &APIPrincipal{
 		User:      user,
 		TokenType: "user",
+		KeyHash:   keyHash,
 	}, nil
+}
+
+// KeyActive re-reads the presented API key and confirms it still belongs to
+// the authenticated owner and that owner is still active. /v1/generate streams
+// call this periodically so revoking a key also cuts off any in-flight NDJSON
+// wait (vivid parity).
+func (s *V1Service) KeyActive(ctx context.Context, principal *APIPrincipal) bool {
+	if principal == nil || principal.User == nil || principal.KeyHash == "" {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	user, err := s.users.GetByAPIKeyHash(ctx, principal.KeyHash)
+	if err != nil || ctx.Err() != nil {
+		return false
+	}
+	return user.ID == principal.User.ID && user.Status == "active"
 }
 
 // ===== /v1 public protocol (vivid-compatible) =====
@@ -371,6 +394,11 @@ func (s *V1Service) SellableModels(ctx context.Context) ([]V1ModelItem, error) {
 			for k := range item.Prices {
 				qualities = append(qualities, k)
 			}
+		}
+		if item.Type == "text" {
+			// Text models only have an internal per-call placeholder tier; callers
+			// must not send a quality for them (vivid parity).
+			qualities = []string{}
 		}
 		entry := V1ModelItem{
 			ID:              item.EffectiveName(),
@@ -435,13 +463,13 @@ func modelDurationSpec(item *model.ModelConfig) *V1ModelDur {
 	return &V1ModelDur{Mode: "options", Options: vals}
 }
 
-// UserBalance — GET /v1/balance. Re-reads the user row so the number is live.
+// UserBalance — GET /v1/balance. Authenticate already loaded the live row;
+// reuse it instead of issuing a second identical query (vivid parity).
 func (s *V1Service) UserBalance(ctx context.Context, principal *APIPrincipal) (float64, error) {
-	user := principal.User
-	if fresh, err := s.users.GetByID(ctx, user.ID); err == nil && fresh != nil {
-		user = fresh
+	if principal == nil || principal.User == nil {
+		return 0, ErrInvalidAPIKey
 	}
-	return user.Credits, nil
+	return principal.User.Credits, nil
 }
 
 // ===== channel dispatch =====
