@@ -326,7 +326,7 @@ async function copyQqGroup() {
   --accent: #18181b;
   --accent-strong: #18181b;
   --primary-soft: rgba(24, 24, 27, 0.06);
-  --grad: linear-gradient(135deg, #27272a 0%, #09090b 100%);
+  --grad: linear-gradient(135deg, #8b5cf6 0%, #6d28d9 100%);
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 3px rgba(15, 23, 42, 0.05);
   --shadow-glow: 0 10px 24px -10px rgba(9, 9, 11, 0.5);
   --ease: cubic-bezier(0.25, 0.1, 0.25, 1);

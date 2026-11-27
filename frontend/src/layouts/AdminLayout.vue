@@ -133,7 +133,8 @@ watch(() => route.path, () => {
 .admin-link:hover { background: rgb(24 24 27 / 0.05); color: var(--fg); }
 .admin-link.active {
   color: var(--accent-fg);
-  background: var(--accent-soft);
+  background: linear-gradient(90deg, rgb(124 58 237 / 0.13), rgb(124 58 237 / 0.06));
+  box-shadow: inset 2px 0 0 var(--accent);
   font-weight: 800;
 }
 .admin-link.active > :deep(svg) { opacity: 1; }
