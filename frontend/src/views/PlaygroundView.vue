@@ -1051,10 +1051,13 @@ onUnmounted(() => {
           <template v-if="focused">
             <!-- done: image / video -->
             <template v-if="focused.status === 'done' && focused.url">
+              <!-- 环境光 backdrop:同图缩略图放大模糊,填满黑边 -->
+              <img :key="'amb-' + focused.id" :src="serverThumb(focused.url)" alt="" aria-hidden="true"
+                   class="absolute inset-0 w-full h-full object-cover scale-[1.45] blur-[42px] brightness-[.45] saturate-[1.5] pointer-events-none select-none" />
               <video v-if="focused.kind === 'video'" :key="focused.id" :src="focused.url" controls muted loop
-                     class="absolute inset-0 w-full h-full object-contain"></video>
+                     class="absolute inset-0 w-full h-full object-contain z-[1] stage-in"></video>
               <img v-else :key="focused.id" :src="focused.url" alt="" @click="lightbox = focused" title="点击放大"
-                   class="absolute inset-0 w-full h-full object-contain cursor-zoom-in" />
+                   class="absolute inset-0 w-full h-full object-contain z-[1] cursor-zoom-in stage-in" />
               <span v-if="focused.kind === 'video'"
                     class="absolute top-2.5 left-2.5 rounded-full bg-black/35 backdrop-blur-md ring-1 ring-white/15 text-[#fafafa] text-[10px] px-2.5 py-1 pointer-events-none z-[2]">
                 视频
@@ -1081,11 +1084,11 @@ onUnmounted(() => {
             <template v-if="focused.status === 'done' && focused.url">
               <div class="absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/80 via-black/25 to-transparent pointer-events-none z-[2]"></div>
               <div class="absolute inset-x-0 bottom-0 p-4 z-[2] pointer-events-none">
-                <div class="text-xs leading-snug font-medium text-[#f4f4f5] line-clamp-2 [text-shadow:0_1px_2px_rgb(0_0_0/0.4)]"
+                <div class="text-[13px] leading-snug font-medium text-[#fafafa] line-clamp-2 [text-shadow:0_1px_4px_rgb(0_0_0/0.55)]"
                      :class="focused.prompt ? 'pointer-events-auto cursor-pointer' : ''"
                      :title="focused.prompt ? '点击复制提示词' : ''"
                      @click.stop="copyPrompt(focused)">{{ focused.prompt }}</div>
-                <div class="text-[10px] mt-1 font-mono text-[#a1a1aa] truncate">
+                <div class="text-[10px] mt-1.5 tracking-[0.14em] text-[#d4d4d8] truncate [text-shadow:0_1px_3px_rgb(0_0_0/0.6)]">
                   {{ focused.model }}<span v-if="focused.deai"> · 去AI</span><span v-if="focused.ratio"> · {{ focused.ratio }}</span><span v-if="focused.resolution"> · {{ focused.resolution }}</span><span v-if="focused.elapsed_ms"> · {{ (focused.elapsed_ms / 1000).toFixed(1) }}s</span>
                 </div>
               </div>
@@ -1095,12 +1098,12 @@ onUnmounted(() => {
             <template v-if="displayItems.length > 1">
               <button type="button" @click="focusStep(-1)" :disabled="focusIdx <= 0" title="上一张"
                       class="absolute left-3 top-1/2 -translate-y-1/2 z-[3] w-10 h-10 rounded-full bg-black/30 backdrop-blur-md ring-1 ring-white/20 text-[#fafafa] grid place-items-center
-                             opacity-0 group-hover/stage:opacity-100 transition-all duration-200 hover:bg-black/55 hover:scale-105 active:scale-95 disabled:!opacity-0">
+                             opacity-50 group-hover/stage:opacity-100 transition-all duration-200 hover:bg-black/55 hover:scale-105 active:scale-95 disabled:!opacity-0">
                 <Icon name="back" class="w-4 h-4" />
               </button>
               <button type="button" @click="focusStep(1)" :disabled="focusIdx >= displayItems.length - 1" title="下一张"
                       class="absolute right-3 top-1/2 -translate-y-1/2 z-[3] w-10 h-10 rounded-full bg-black/30 backdrop-blur-md ring-1 ring-white/20 text-[#fafafa] grid place-items-center
-                             opacity-0 group-hover/stage:opacity-100 transition-all duration-200 hover:bg-black/55 hover:scale-105 active:scale-95 disabled:!opacity-0">
+                             opacity-50 group-hover/stage:opacity-100 transition-all duration-200 hover:bg-black/55 hover:scale-105 active:scale-95 disabled:!opacity-0">
                 <Icon name="back" class="w-4 h-4 rotate-180" />
               </button>
             </template>
@@ -1182,6 +1185,8 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+@keyframes stage-in { from { opacity: 0; transform: scale(0.985); } to { opacity: 1; transform: none; } }
+.stage-in { animation: stage-in 0.35s ease both; }
 .fade-enter-active, .fade-leave-active { transition: opacity 0.15s ease; }
 .fade-enter-from, .fade-leave-to { opacity: 0; }
 
