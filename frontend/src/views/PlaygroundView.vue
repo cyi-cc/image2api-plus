@@ -64,7 +64,21 @@ const taskKey = (x) => [x.model, x.kind, (x.prompt || '').trim()].join('|')
 // Up to 10 cards (一行五个 × 2): in-session tasks first, then the server's recent
 // rows (进行中 + 成功) so the grid stays filled; loadHistory() prunes an optimistic
 // task once the server tracks it → never a duplicate. 新的顶掉老的.
-const displayItems = computed(() => [...tasks.value, ...history.value].slice(0, 12))
+const displayItems = computed(() => [...tasks.value, ...history.value].slice(0, 5))
+
+// ---- 大图 + 缩略图条焦点导航 ----
+// 焦点默认最新一张(下标 0);点缩略图/大图箭头/键盘 ←→ 切换。新任务进来时
+// run() 把焦点重置到最新;焦点项被删除或淘汰出窗口时回落到剩余最新一张。
+const focusIdx = ref(0)
+const focused = computed(() => displayItems.value[focusIdx.value] || null)
+watch(displayItems, (list) => {
+  if (focusIdx.value >= list.length) focusIdx.value = Math.max(0, list.length - 1)
+})
+function focusStep(d) {
+  const n = focusIdx.value + d
+  if (n < 0 || n >= displayItems.value.length) return
+  focusIdx.value = n
+}
 
 // ---- derived ----
 const models = computed(() =>
@@ -572,6 +586,7 @@ async function run() {
   tasks.value = tasks.value.filter((t) => t.status !== 'failed')
   // Fire N independent tasks (no await between them → all run concurrently).
   for (let i = 0; i < n; i++) fireOne()
+  focusIdx.value = 0 // 焦点跳到新任务
 }
 
 async function fireOne() {
@@ -774,7 +789,14 @@ async function storedLastFrameDataUrl(url) {
   } catch { return '' }
 }
 
-function onKey(e) { if (e.key === 'Escape') lightbox.value = null }
+function onKey(e) {
+  if (e.key === 'Escape') { lightbox.value = null; return }
+  const t = e.target
+  const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)
+  if (typing || lightbox.value) return
+  if (e.key === 'ArrowLeft') focusStep(-1)
+  else if (e.key === 'ArrowRight') focusStep(1)
+}
 
 onMounted(async () => {
   refreshMe()   // pull the latest real balance
@@ -1020,85 +1042,123 @@ onUnmounted(() => {
 
     </div>
 
-    <!-- RIGHT: concurrent gallery — one card per task, newest first; filled up to
-         10 with the user's recent results. No lock: 生成 can be clicked anytime.
-         min-w-0 keeps a long prompt from blowing the 1fr track wider than the page. -->
+    <!-- RIGHT: 大图预览 + 缩略图条(最近 5 张)。点缩略图/箭头/键盘 ←→ 切换焦点;
+         大图点击仍开 Lightbox,小图 hover 保留下载/参考/删除操作。 -->
     <div class="min-w-0">
-      <div v-if="displayItems.length" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
-        <div v-for="item in displayItems" :key="item.id"
-             class="group relative rounded-xl overflow-hidden ring-1 ring-slate-200 bg-slate-100 aspect-[4/5]">
-          <!-- done: media + caption -->
-          <template v-if="item.status === 'done' && item.url">
-            <!-- first-frame still as background-image (same as image cards); the
-                 hidden probe img flips to the <video> fallback for old videos. -->
-            <div v-if="item.kind === 'video' && !thumbFail[item.id]" @click="lightbox = item" title="点击播放"
-                 :style="{ backgroundImage: `url(${item.url}.thumb.jpg)` }"
-                 class="absolute inset-0 w-full h-full bg-cover bg-center cursor-zoom-in transition-transform duration-300 group-hover:scale-105">
-              <img :src="item.url + '.thumb.jpg'" class="hidden" @error="thumbFail[item.id] = true" />
+      <template v-if="displayItems.length">
+        <!-- 大图预览区:黑底 contain,各种比例不裁切 -->
+        <div class="group/stage relative rounded-xl overflow-hidden ring-1 ring-slate-200 bg-black aspect-[16/10]">
+          <template v-if="focused">
+            <!-- done: image / video -->
+            <template v-if="focused.status === 'done' && focused.url">
+              <video v-if="focused.kind === 'video'" :key="focused.id" :src="focused.url" controls muted loop
+                     class="absolute inset-0 w-full h-full object-contain"></video>
+              <img v-else :key="focused.id" :src="focused.url" alt="" @click="lightbox = focused" title="点击放大"
+                   class="absolute inset-0 w-full h-full object-contain cursor-zoom-in" />
+              <span v-if="focused.kind === 'video'"
+                    class="absolute top-2 left-2 rounded-md bg-black/55 ring-1 ring-white/10 text-white text-[10px] px-1.5 py-0.5 pointer-events-none z-[2]">
+                视频
+              </span>
+            </template>
+            <!-- pending / running -->
+            <div v-else-if="focused.status === 'pending' || focused.status === 'running'"
+                 class="absolute inset-0 grid place-items-center text-slate-400 text-xs px-6 text-center">
+              <div class="flex flex-col items-center gap-2">
+                <span class="w-10 h-10 rounded-xl bg-white/10 grid place-items-center animate-pulse"><Icon name="spark" class="w-4 h-4" /></span>
+                {{ focused.kind === 'video' ? '生成视频中…' : '生成中…' }}
+                <span class="text-[10px] text-slate-400/80 line-clamp-1 max-w-full">{{ focused.prompt }}</span>
+              </div>
             </div>
-            <video v-else-if="item.kind === 'video'" :src="item.url" muted loop preload="metadata"
-                   @click="lightbox = item" title="点击放大"
-                   class="absolute inset-0 w-full h-full object-cover cursor-zoom-in"
-                   @mouseenter="$event.target.play && $event.target.play()"
-                   @mouseleave="$event.target.pause && $event.target.pause()" />
-            <!-- background-image (not <img>) so Edge shows no 视觉搜索 overlay icon. -->
-            <div v-else @click="lightbox = item" title="点击放大"
-                 :style="{ backgroundImage: `url(${item.url}.thumb.jpg)` }"
-                 class="absolute inset-0 w-full h-full bg-cover bg-center cursor-zoom-in transition-transform duration-300 group-hover:scale-105"></div>
-            <div class="absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/85 via-black/30 to-transparent pointer-events-none"></div>
-            <!-- 类型角标：视频卡标"视频"，图片卡不加 -->
-            <span v-if="item.kind === 'video'"
-                  class="absolute top-2 left-2 rounded-md bg-black/55 ring-1 ring-white/10 text-white text-[10px] px-1.5 py-0.5 pointer-events-none">
-              视频
+            <!-- failed -->
+            <div v-else class="absolute inset-0 grid place-items-center text-rose-500 text-xs px-6 text-center">
+              <div>
+                <Icon name="close" class="w-6 h-6 mx-auto mb-1 opacity-60" />
+                <div>生成失败</div>
+                <div v-if="focused.error" class="text-[10px] text-rose-400 line-clamp-2 mt-1">{{ focused.error }}</div>
+              </div>
+            </div>
+            <!-- 计数 -->
+            <span class="absolute top-2 right-2 rounded-md bg-black/45 text-white/85 text-[10px] px-2 py-0.5 tabular-nums pointer-events-none z-[2]">
+              {{ focusIdx + 1 }} / {{ displayItems.length }}
             </span>
-            <!-- hover action: 上参考图. Image → use as reference; video → 末帧设为首帧
-                 (only shown when the model supports 首尾帧). Clicking the media zooms. -->
-            <div class="absolute top-2 right-2 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-              <button v-if="item.kind !== 'video'" @click.stop.prevent="copyImage(item.url)" title="复制图片"
-                      class="w-7 h-7 rounded-lg bg-black/50 ring-1 ring-white/10 hover:bg-black/70 text-white grid place-items-center">
-                <Icon name="copy" class="w-3.5 h-3.5" />
+            <!-- 左右切换:hover 显现 -->
+            <template v-if="displayItems.length > 1">
+              <button type="button" @click="focusStep(-1)" :disabled="focusIdx <= 0" title="上一张"
+                      class="absolute left-2 top-1/2 -translate-y-1/2 z-[3] w-9 h-9 rounded-full bg-black/45 ring-1 ring-white/15 text-white grid place-items-center
+                             opacity-0 group-hover/stage:opacity-100 transition-opacity hover:bg-black/70 disabled:!opacity-0">
+                <Icon name="back" class="w-4 h-4" />
               </button>
-              <a :href="item.url" :download="(item.url || '').split('/').pop()" @click.stop title="下载"
-                 class="w-7 h-7 rounded-lg bg-black/50 ring-1 ring-white/10 hover:bg-black/70 text-white grid place-items-center">
-                <Icon name="download" class="w-3.5 h-3.5" />
-              </a>
-              <button v-if="item.kind === 'video' ? (refMode === 'frame' && maxRefs > 0) : (maxRefs > 0)"
-                      @click.stop="item.kind === 'video' ? useVideoFrame(item) : useAsRef(item)"
-                      :title="item.kind === 'video' ? '把末帧设为首帧' : '作为参考图'"
-                      class="w-7 h-7 rounded-lg bg-black/50 ring-1 ring-white/10 hover:bg-black/70 text-white grid place-items-center">
-                <Icon name="plus" class="w-3.5 h-3.5" />
+              <button type="button" @click="focusStep(1)" :disabled="focusIdx >= displayItems.length - 1" title="下一张"
+                      class="absolute right-2 top-1/2 -translate-y-1/2 z-[3] w-9 h-9 rounded-full bg-black/45 ring-1 ring-white/15 text-white grid place-items-center
+                             opacity-0 group-hover/stage:opacity-100 transition-opacity hover:bg-black/70 disabled:!opacity-0">
+                <Icon name="back" class="w-4 h-4 rotate-180" />
               </button>
-              <button @click.stop.prevent="deleteItem(item)" title="删除"
-                      class="w-7 h-7 rounded-lg bg-black/50 ring-1 ring-white/10 hover:bg-rose-600/80 text-white grid place-items-center">
-                <Icon name="trash" class="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <div class="absolute inset-x-0 bottom-0 p-2.5 pointer-events-none">
-              <div class="pg-cap text-[11px] leading-tight font-medium line-clamp-2 transition-colors"
-                   :class="item.prompt ? 'pointer-events-auto cursor-pointer' : ''"
-                   :title="item.prompt ? '点击复制提示词' : ''" @click.stop="copyPrompt(item)">{{ item.prompt }}</div>
-              <div class="pg-cap-sub text-[9px] mt-0.5 font-mono truncate">{{ item.model }}<span v-if="item.deai"> · <span class="text-[#71717a]">去AI</span></span><span v-if="item.elapsed_ms"> · {{ (item.elapsed_ms / 1000).toFixed(1) }}s</span></div>
-            </div>
+            </template>
           </template>
-          <!-- pending / running -->
-          <div v-else-if="item.status === 'pending' || item.status === 'running'"
-               class="absolute inset-0 grid place-items-center text-slate-400 text-xs px-3 text-center">
-            <div class="flex flex-col items-center gap-2">
-              <span class="w-10 h-10 rounded-xl bg-white grid place-items-center animate-pulse"><Icon name="spark" class="w-4 h-4" /></span>
-              {{ item.kind === 'video' ? '生成视频中…' : '生成中…' }}
-              <span class="text-[10px] text-slate-400/80 line-clamp-1 max-w-full">{{ item.prompt }}</span>
-            </div>
+        </div>
+
+        <!-- 焦点图信息行 -->
+        <div v-if="focused" class="px-1 pt-2.5">
+          <div class="text-xs leading-relaxed font-medium theme-text line-clamp-2"
+               :class="focused.prompt ? 'cursor-pointer' : ''" :title="focused.prompt ? '点击复制提示词' : ''"
+               @click.stop="copyPrompt(focused)">{{ focused.prompt }}</div>
+          <div class="text-[10px] mt-0.5 font-mono text-slate-400 truncate">
+            {{ focused.model }}<span v-if="focused.deai"> · 去AI</span><span v-if="focused.ratio"> · {{ focused.ratio }}</span><span v-if="focused.resolution"> · {{ focused.resolution }}</span><span v-if="focused.elapsed_ms"> · {{ (focused.elapsed_ms / 1000).toFixed(1) }}s</span>
           </div>
-          <!-- failed -->
-          <div v-else class="absolute inset-0 grid place-items-center text-rose-500 text-xs px-3 text-center">
-            <div>
-              <Icon name="close" class="w-6 h-6 mx-auto mb-1 opacity-60" />
-              <div>生成失败</div>
-              <div v-if="item.error" class="text-[10px] text-rose-400 line-clamp-2 mt-1">{{ item.error }}</div>
+        </div>
+
+        <!-- 缩略图条:固定 5 个一屏,无滚动条,焦点高亮 -->
+        <div class="flex gap-2 mt-3">
+          <div v-for="(item, i) in displayItems" :key="item.id" @click="focusIdx = i"
+               class="group relative flex-1 min-w-0 aspect-square rounded-lg overflow-hidden ring-1 ring-slate-200 bg-slate-100 cursor-pointer transition-all"
+               :class="i === focusIdx ? 'ring-2 !ring-slate-900 opacity-100' : 'opacity-60 hover:opacity-100'">
+            <template v-if="item.status === 'done' && item.url">
+              <div v-if="item.kind === 'video' && !thumbFail[item.id]"
+                   :style="{ backgroundImage: `url(${item.url}.thumb.jpg)` }"
+                   class="absolute inset-0 w-full h-full bg-cover bg-center">
+                <img :src="item.url + '.thumb.jpg'" class="hidden" @error="thumbFail[item.id] = true" />
+              </div>
+              <video v-else-if="item.kind === 'video'" :src="item.url" muted preload="metadata"
+                     class="absolute inset-0 w-full h-full object-cover" />
+              <div v-else :style="{ backgroundImage: `url(${item.url}.thumb.jpg)` }"
+                   class="absolute inset-0 w-full h-full bg-cover bg-center"></div>
+              <span v-if="item.kind === 'video'"
+                    class="absolute top-1 left-1 rounded bg-black/55 text-white text-[8px] px-1 py-px pointer-events-none">视频</span>
+              <!-- hover 迷你操作 -->
+              <div class="absolute inset-x-0 bottom-0 flex justify-center gap-1 pb-1.5 pt-4 bg-gradient-to-t from-black/60 to-transparent
+                          opacity-0 group-hover:opacity-100 transition-opacity" @click.stop>
+                <button v-if="item.kind !== 'video'" @click.stop.prevent="copyImage(item.url)" title="复制图片"
+                        class="w-5 h-5 rounded-md bg-white/20 backdrop-blur-sm hover:bg-white/35 text-white grid place-items-center">
+                  <Icon name="copy" class="w-2.5 h-2.5" />
+                </button>
+                <a :href="item.url" :download="(item.url || '').split('/').pop()" @click.stop title="下载"
+                   class="w-5 h-5 rounded-md bg-white/20 backdrop-blur-sm hover:bg-white/35 text-white grid place-items-center">
+                  <Icon name="download" class="w-2.5 h-2.5" />
+                </a>
+                <button v-if="item.kind === 'video' ? (refMode === 'frame' && maxRefs > 0) : (maxRefs > 0)"
+                        @click.stop="item.kind === 'video' ? useVideoFrame(item) : useAsRef(item)"
+                        :title="item.kind === 'video' ? '把末帧设为首帧' : '作为参考图'"
+                        class="w-5 h-5 rounded-md bg-white/20 backdrop-blur-sm hover:bg-white/35 text-white grid place-items-center">
+                  <Icon name="plus" class="w-2.5 h-2.5" />
+                </button>
+                <button @click.stop.prevent="deleteItem(item)" title="删除"
+                        class="w-5 h-5 rounded-md bg-white/20 backdrop-blur-sm hover:bg-rose-600/80 text-white grid place-items-center">
+                  <Icon name="trash" class="w-2.5 h-2.5" />
+                </button>
+              </div>
+            </template>
+            <!-- pending / running -->
+            <div v-else-if="item.status === 'pending' || item.status === 'running'"
+                 class="absolute inset-0 grid place-items-center">
+              <span class="w-5 h-5 rounded-md bg-white grid place-items-center animate-pulse shadow-sm"><Icon name="spark" class="w-2.5 h-2.5 text-slate-400" /></span>
+            </div>
+            <!-- failed -->
+            <div v-else class="absolute inset-0 grid place-items-center bg-rose-50">
+              <Icon name="close" class="w-4 h-4 text-rose-400" />
             </div>
           </div>
         </div>
-      </div>
+      </template>
     </div>
 
     <!-- Lightbox — shared component, consistent with 图片管理 / 日志 -->
