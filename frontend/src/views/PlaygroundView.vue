@@ -1081,6 +1081,20 @@ onUnmounted(() => {
             <span class="absolute top-2 right-2 rounded-md bg-black/45 text-white/85 text-[10px] px-2 py-0.5 tabular-nums pointer-events-none z-[2]">
               {{ focusIdx + 1 }} / {{ displayItems.length }}
             </span>
+            <!-- 图内信息层:底部渐变 + prompt/参数(仅完成态) -->
+            <template v-if="focused.status === 'done' && focused.url">
+              <div class="absolute inset-x-0 bottom-0 h-2/5 bg-gradient-to-t from-black/85 via-black/30 to-transparent pointer-events-none z-[2]"></div>
+              <div class="absolute inset-x-0 bottom-0 p-3 z-[2] pointer-events-none">
+                <div class="text-[11px] leading-tight font-medium text-white/95 line-clamp-2"
+                     :class="focused.prompt ? 'pointer-events-auto cursor-pointer' : ''"
+                     :title="focused.prompt ? '点击复制提示词' : ''"
+                     @click.stop="copyPrompt(focused)">{{ focused.prompt }}</div>
+                <div class="text-[9px] mt-0.5 font-mono text-white/60 truncate">
+                  {{ focused.model }}<span v-if="focused.deai"> · 去AI</span><span v-if="focused.ratio"> · {{ focused.ratio }}</span><span v-if="focused.resolution"> · {{ focused.resolution }}</span><span v-if="focused.elapsed_ms"> · {{ (focused.elapsed_ms / 1000).toFixed(1) }}s</span>
+                </div>
+              </div>
+            </template>
+
             <!-- 左右切换:hover 显现 -->
             <template v-if="displayItems.length > 1">
               <button type="button" @click="focusStep(-1)" :disabled="focusIdx <= 0" title="上一张"
@@ -1095,16 +1109,6 @@ onUnmounted(() => {
               </button>
             </template>
           </template>
-        </div>
-
-        <!-- 焦点图信息行 -->
-        <div v-if="focused" class="px-1 pt-2.5">
-          <div class="text-xs leading-relaxed font-medium theme-text line-clamp-2"
-               :class="focused.prompt ? 'cursor-pointer' : ''" :title="focused.prompt ? '点击复制提示词' : ''"
-               @click.stop="copyPrompt(focused)">{{ focused.prompt }}</div>
-          <div class="text-[10px] mt-0.5 font-mono text-slate-400 truncate">
-            {{ focused.model }}<span v-if="focused.deai"> · 去AI</span><span v-if="focused.ratio"> · {{ focused.ratio }}</span><span v-if="focused.resolution"> · {{ focused.resolution }}</span><span v-if="focused.elapsed_ms"> · {{ (focused.elapsed_ms / 1000).toFixed(1) }}s</span>
-          </div>
         </div>
 
         <!-- 缩略图条:固定 5 个一屏,无滚动条,焦点高亮 -->
