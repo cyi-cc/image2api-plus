@@ -1047,7 +1047,7 @@ onUnmounted(() => {
     <div class="min-w-0">
       <template v-if="displayItems.length">
         <!-- 大图预览区:黑底 contain,各种比例不裁切 -->
-        <div class="group/stage relative rounded-xl overflow-hidden ring-1 ring-slate-200 bg-black aspect-[16/10]">
+        <div class="group/stage relative rounded-xl overflow-hidden ring-1 ring-slate-200 bg-black aspect-video">
           <template v-if="focused">
             <!-- done: image / video -->
             <template v-if="focused.status === 'done' && focused.url">
