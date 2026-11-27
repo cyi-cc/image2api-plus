@@ -1047,7 +1047,7 @@ onUnmounted(() => {
     <div class="min-w-0">
       <template v-if="displayItems.length">
         <!-- 大图预览区:黑底 contain,各种比例不裁切 -->
-        <div class="group/stage relative rounded-xl overflow-hidden ring-1 ring-slate-200 bg-black aspect-video">
+        <div class="group/stage relative rounded-2xl overflow-hidden ring-1 ring-black/10 bg-black aspect-video shadow-lg shadow-slate-900/10">
           <template v-if="focused">
             <!-- done: image / video -->
             <template v-if="focused.status === 'done' && focused.url">
@@ -1056,7 +1056,7 @@ onUnmounted(() => {
               <img v-else :key="focused.id" :src="focused.url" alt="" @click="lightbox = focused" title="点击放大"
                    class="absolute inset-0 w-full h-full object-contain cursor-zoom-in" />
               <span v-if="focused.kind === 'video'"
-                    class="absolute top-2 left-2 rounded-md bg-black/55 ring-1 ring-white/10 text-white text-[10px] px-1.5 py-0.5 pointer-events-none z-[2]">
+                    class="absolute top-2.5 left-2.5 rounded-full bg-black/35 backdrop-blur-md ring-1 ring-white/15 text-white/90 text-[10px] px-2.5 py-1 pointer-events-none z-[2]">
                 视频
               </span>
             </template>
@@ -1078,18 +1078,18 @@ onUnmounted(() => {
               </div>
             </div>
             <!-- 计数 -->
-            <span class="absolute top-2 right-2 rounded-md bg-black/45 text-white/85 text-[10px] px-2 py-0.5 tabular-nums pointer-events-none z-[2]">
+            <span class="absolute top-2.5 right-2.5 rounded-full bg-black/35 backdrop-blur-md ring-1 ring-white/15 text-white/90 text-[10px] px-2.5 py-1 tabular-nums pointer-events-none z-[2]">
               {{ focusIdx + 1 }} / {{ displayItems.length }}
             </span>
             <!-- 图内信息层:底部渐变 + prompt/参数(仅完成态) -->
             <template v-if="focused.status === 'done' && focused.url">
-              <div class="absolute inset-x-0 bottom-0 h-2/5 bg-gradient-to-t from-black/85 via-black/30 to-transparent pointer-events-none z-[2]"></div>
-              <div class="absolute inset-x-0 bottom-0 p-3 z-[2] pointer-events-none">
-                <div class="text-[11px] leading-tight font-medium text-white/95 line-clamp-2"
+              <div class="absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/80 via-black/25 to-transparent pointer-events-none z-[2]"></div>
+              <div class="absolute inset-x-0 bottom-0 p-4 z-[2] pointer-events-none">
+                <div class="text-xs leading-snug font-medium text-white/95 line-clamp-2 [text-shadow:0_1px_2px_rgb(0_0_0/0.4)]"
                      :class="focused.prompt ? 'pointer-events-auto cursor-pointer' : ''"
                      :title="focused.prompt ? '点击复制提示词' : ''"
                      @click.stop="copyPrompt(focused)">{{ focused.prompt }}</div>
-                <div class="text-[9px] mt-0.5 font-mono text-white/60 truncate">
+                <div class="text-[10px] mt-1 font-mono text-white/55 truncate">
                   {{ focused.model }}<span v-if="focused.deai"> · 去AI</span><span v-if="focused.ratio"> · {{ focused.ratio }}</span><span v-if="focused.resolution"> · {{ focused.resolution }}</span><span v-if="focused.elapsed_ms"> · {{ (focused.elapsed_ms / 1000).toFixed(1) }}s</span>
                 </div>
               </div>
@@ -1098,13 +1098,13 @@ onUnmounted(() => {
             <!-- 左右切换:hover 显现 -->
             <template v-if="displayItems.length > 1">
               <button type="button" @click="focusStep(-1)" :disabled="focusIdx <= 0" title="上一张"
-                      class="absolute left-2 top-1/2 -translate-y-1/2 z-[3] w-9 h-9 rounded-full bg-black/45 ring-1 ring-white/15 text-white grid place-items-center
-                             opacity-0 group-hover/stage:opacity-100 transition-opacity hover:bg-black/70 disabled:!opacity-0">
+                      class="absolute left-3 top-1/2 -translate-y-1/2 z-[3] w-10 h-10 rounded-full bg-black/30 backdrop-blur-md ring-1 ring-white/20 text-white grid place-items-center
+                             opacity-0 group-hover/stage:opacity-100 transition-all duration-200 hover:bg-black/55 hover:scale-105 active:scale-95 disabled:!opacity-0">
                 <Icon name="back" class="w-4 h-4" />
               </button>
               <button type="button" @click="focusStep(1)" :disabled="focusIdx >= displayItems.length - 1" title="下一张"
-                      class="absolute right-2 top-1/2 -translate-y-1/2 z-[3] w-9 h-9 rounded-full bg-black/45 ring-1 ring-white/15 text-white grid place-items-center
-                             opacity-0 group-hover/stage:opacity-100 transition-opacity hover:bg-black/70 disabled:!opacity-0">
+                      class="absolute right-3 top-1/2 -translate-y-1/2 z-[3] w-10 h-10 rounded-full bg-black/30 backdrop-blur-md ring-1 ring-white/20 text-white grid place-items-center
+                             opacity-0 group-hover/stage:opacity-100 transition-all duration-200 hover:bg-black/55 hover:scale-105 active:scale-95 disabled:!opacity-0">
                 <Icon name="back" class="w-4 h-4 rotate-180" />
               </button>
             </template>
@@ -1112,10 +1112,10 @@ onUnmounted(() => {
         </div>
 
         <!-- 缩略图条:固定 5 个一屏,无滚动条,焦点高亮 -->
-        <div class="flex gap-2 mt-3">
+        <div class="flex gap-2.5 mt-3">
           <div v-for="(item, i) in displayItems" :key="item.id" @click="focusIdx = i"
-               class="group relative flex-1 min-w-0 aspect-square rounded-lg overflow-hidden ring-1 ring-slate-200 bg-slate-100 cursor-pointer transition-all"
-               :class="i === focusIdx ? 'ring-2 !ring-slate-900 opacity-100' : 'opacity-60 hover:opacity-100'">
+               class="group relative flex-1 min-w-0 aspect-square rounded-xl overflow-hidden ring-1 ring-black/10 bg-slate-100 cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md"
+               :class="i === focusIdx ? '!ring-2 !ring-slate-900 shadow-md opacity-100' : 'opacity-60 hover:opacity-100'">
             <template v-if="item.status === 'done' && item.url">
               <div v-if="item.kind === 'video' && !thumbFail[item.id]"
                    :style="{ backgroundImage: `url(${item.url}.thumb.jpg)` }"
@@ -1132,21 +1132,21 @@ onUnmounted(() => {
               <div class="absolute inset-x-0 bottom-0 flex justify-center gap-1 pb-1.5 pt-4 bg-gradient-to-t from-black/60 to-transparent
                           opacity-0 group-hover:opacity-100 transition-opacity" @click.stop>
                 <button v-if="item.kind !== 'video'" @click.stop.prevent="copyImage(item.url)" title="复制图片"
-                        class="w-5 h-5 rounded-md bg-white/20 backdrop-blur-sm hover:bg-white/35 text-white grid place-items-center">
+                        class="w-5 h-5 rounded-lg bg-white/25 backdrop-blur-md hover:bg-white/35 text-white grid place-items-center">
                   <Icon name="copy" class="w-2.5 h-2.5" />
                 </button>
                 <a :href="item.url" :download="(item.url || '').split('/').pop()" @click.stop title="下载"
-                   class="w-5 h-5 rounded-md bg-white/20 backdrop-blur-sm hover:bg-white/35 text-white grid place-items-center">
+                   class="w-5 h-5 rounded-lg bg-white/25 backdrop-blur-md hover:bg-white/35 text-white grid place-items-center">
                   <Icon name="download" class="w-2.5 h-2.5" />
                 </a>
                 <button v-if="item.kind === 'video' ? (refMode === 'frame' && maxRefs > 0) : (maxRefs > 0)"
                         @click.stop="item.kind === 'video' ? useVideoFrame(item) : useAsRef(item)"
                         :title="item.kind === 'video' ? '把末帧设为首帧' : '作为参考图'"
-                        class="w-5 h-5 rounded-md bg-white/20 backdrop-blur-sm hover:bg-white/35 text-white grid place-items-center">
+                        class="w-5 h-5 rounded-lg bg-white/25 backdrop-blur-md hover:bg-white/35 text-white grid place-items-center">
                   <Icon name="plus" class="w-2.5 h-2.5" />
                 </button>
                 <button @click.stop.prevent="deleteItem(item)" title="删除"
-                        class="w-5 h-5 rounded-md bg-white/20 backdrop-blur-sm hover:bg-rose-600/80 text-white grid place-items-center">
+                        class="w-5 h-5 rounded-lg bg-white/25 backdrop-blur-md hover:bg-rose-600/80 text-white grid place-items-center">
                   <Icon name="trash" class="w-2.5 h-2.5" />
                 </button>
               </div>
