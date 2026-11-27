@@ -175,7 +175,8 @@ type SaveChannelDto struct {
 // transaction as the channel row (vivid parity: atomic save + model sync).
 // Edits that touch only name / enabled / concurrency / weight skip the upstream
 // call and leave bindings untouched. The returned warning carries non-fatal
-// catalog notes ("upstream removed models", skipped invalid specs).
+// catalog notes (add/update tally, skipped invalid specs); a no-change save
+// with a clean catalog stays silent.
 func (s *ChannelService) Save(ctx context.Context, d SaveChannelDto) (*model.Channel, string, error) {
 	name := strings.TrimSpace(d.Name)
 	base := strings.TrimRight(strings.TrimSpace(d.BaseURL), "/")
@@ -283,7 +284,12 @@ func (s *ChannelService) Save(ctx context.Context, d SaveChannelDto) (*model.Cha
 			return terr
 		}
 		if catalog != nil {
-			warn, terr = s.applyChannelCatalog(ctx, chRepo, modelRepo, row.ID, catalog)
+			var created, updated int
+			var note string
+			created, updated, note, terr = s.applyChannelCatalog(ctx, chRepo, modelRepo, row.ID, catalog)
+			if terr == nil {
+				warn = importWarning(created, updated, note)
+			}
 		}
 		return terr
 	})
@@ -318,19 +324,12 @@ func (s *ChannelService) SyncModels(ctx context.Context, channelID string) (stri
 	if _, err := s.channels.Get(ctx, strings.TrimSpace(channelID)); err != nil {
 		return "", err
 	}
-	warn, err := s.syncChannelModels(ctx, channelID)
-	if err != nil {
-		return "", err
-	}
-	if warn != "" {
-		return warn, nil
-	}
-	return "已同步上游模型", nil
+	return s.syncChannelModels(ctx, channelID)
 }
 
 // syncChannelModels full-syncs a saved channel: upstream /v1/models is the
-// truth, bindings on this channel that disappeared are unlinked, but local
-// models/specs/prices are never deleted (vivid parity).
+// truth for additions and updates, but models absent upstream stay bound —
+// pulling never unlinks, delists or deletes local rows (vivid parity).
 func (s *ChannelService) syncChannelModels(ctx context.Context, channelID string) (string, error) {
 	ch, err := s.channels.Get(ctx, channelID)
 	if err != nil {
@@ -344,7 +343,8 @@ func (s *ChannelService) syncChannelModels(ctx context.Context, channelID string
 	if err != nil {
 		return "", err
 	}
-	var warn string
+	var created, updated int
+	var note string
 	err = s.channels.Transaction(ctx, func(tx *gorm.DB) error {
 		chRepo := repo.NewChannelRepository(tx)
 		current, gerr := chRepo.GetForUpdate(ctx, channelID)
@@ -354,10 +354,49 @@ func (s *ChannelService) syncChannelModels(ctx context.Context, channelID string
 		if err := channelConnectionChanged(ch, current); err != nil {
 			return err
 		}
-		warn, gerr = s.applyChannelCatalog(ctx, chRepo, repo.NewModelRepository(tx), channelID, catalog)
+		created, updated, note, gerr = s.applyChannelCatalog(ctx, chRepo, repo.NewModelRepository(tx), channelID, catalog)
 		return gerr
 	})
-	return warn, err
+	if err != nil {
+		return "", err
+	}
+	return appendSyncNote(importSummary(created, updated), note), nil
+}
+
+// importSummary renders the post-import tally line (vivid parity):
+// "新增 N 个模型、更新 M 个模型", all-unchanged → "所有模型均已是最新版本".
+func importSummary(created, updated int) string {
+	parts := make([]string, 0, 2)
+	if created > 0 {
+		parts = append(parts, fmt.Sprintf("新增 %d 个模型", created))
+	}
+	if updated > 0 {
+		parts = append(parts, fmt.Sprintf("更新 %d 个模型", updated))
+	}
+	if len(parts) == 0 {
+		return "所有模型均已是最新版本"
+	}
+	return strings.Join(parts, "、")
+}
+
+// appendSyncNote joins the tally line with a non-fatal catalog note.
+func appendSyncNote(summary, note string) string {
+	if note == "" {
+		return summary
+	}
+	if summary == "" {
+		return note
+	}
+	return summary + "；" + note
+}
+
+// importWarning is the auto-sync warning surfaced after a channel save:
+// silent when nothing changed and nothing was skipped.
+func importWarning(created, updated int, note string) string {
+	if created == 0 && updated == 0 {
+		return note
+	}
+	return appendSyncNote(importSummary(created, updated), note)
 }
 
 // channelModelCatalog is one upstream /v1/models snapshot. listed includes
@@ -409,15 +448,16 @@ func normalizeChannelCatalog(models []upstream.RemoteModel) (*channelModelCatalo
 // applyChannelCatalog upserts every upstream model and rebinds them to the
 // channel. Existing local aliases win over the upstream id: a binding whose
 // local model differs from the upstream id keeps that local name (vivid's
-// applyCatalog semantics). Must run inside the channel's row-lock transaction.
-func (s *ChannelService) applyChannelCatalog(ctx context.Context, chRepo *repo.ChannelRepository, modelRepo *repo.ModelRepository, channelID string, catalog *channelModelCatalog) (string, error) {
+// applyCatalog semantics). Pulling only adds or updates local models — absent
+// upstream entries stay bound and listed, never unlinked or deleted. Must run
+// inside the channel's row-lock transaction.
+func (s *ChannelService) applyChannelCatalog(ctx context.Context, chRepo *repo.ChannelRepository, modelRepo *repo.ModelRepository, channelID string, catalog *channelModelCatalog) (created, updated int, note string, err error) {
 	bindings, err := chRepo.Bindings(ctx, channelID)
 	if err != nil {
-		return "", fmt.Errorf("channel: load bindings for sync: %w", err)
+		return 0, 0, "", fmt.Errorf("channel: load bindings for sync: %w", err)
 	}
 	aliases := make(map[string][]string, len(bindings))
 	byCode := make(map[string]string, len(bindings))
-	stale := make([]string, 0)
 	for _, b := range bindings {
 		upstreamID := b.UpstreamModel
 		if upstreamID == "" {
@@ -425,9 +465,6 @@ func (s *ChannelService) applyChannelCatalog(ctx context.Context, chRepo *repo.C
 		}
 		aliases[upstreamID] = append(aliases[upstreamID], b.ModelID)
 		byCode[b.ModelID] = upstreamID
-		if !catalog.listed[upstreamID] {
-			stale = append(stale, b.ModelID)
-		}
 	}
 	specs := make([]ChannelModelSpec, 0, len(catalog.specs))
 	skipped := slices.Clone(catalog.skipped)
@@ -448,26 +485,15 @@ func (s *ChannelService) applyChannelCatalog(ctx context.Context, chRepo *repo.C
 		}
 		specs = append(specs, spec)
 	}
-	if _, _, err := linkModelSpecs(ctx, chRepo, modelRepo, channelID, specs); err != nil {
-		return "", err
+	created, updated, err = linkModelSpecs(ctx, chRepo, modelRepo, channelID, specs)
+	if err != nil {
+		return 0, 0, "", err
 	}
-	upstreamIDs := make([]string, 0, len(catalog.listed))
-	for id := range catalog.listed {
-		upstreamIDs = append(upstreamIDs, id)
-	}
-	if err := chRepo.UnbindExcept(ctx, channelID, upstreamIDs); err != nil {
-		return "", fmt.Errorf("channel: unlink unavailable models: %w", err)
-	}
-	slices.Sort(stale)
 	slices.Sort(skipped)
-	notes := make([]string, 0, 2)
-	if len(stale) > 0 {
-		notes = append(notes, fmt.Sprintf("上游已移除模型：%s", strings.Join(stale, "、")))
-	}
 	if len(skipped) > 0 {
-		notes = append(notes, fmt.Sprintf("跳过 %d 个异常项：%s", len(skipped), strings.Join(skipped, "；")))
+		note = fmt.Sprintf("跳过 %d 个异常项：%s", len(skipped), strings.Join(skipped, "；"))
 	}
-	return strings.Join(notes, "；"), nil
+	return created, updated, note, nil
 }
 
 // normalizeRemoteModel validates an upstream /v1/models item into an import
@@ -637,9 +663,10 @@ type FetchModelsDto struct {
 }
 
 // FetchModels lists the upstream's sellable models; when a saved channel id is
-// given, items already bound to that channel are flagged Bound (with the local
-// alias echoed back) and bindings the upstream dropped are returned as Missing
-// rows for the cleanup section.
+// given, items already bound to that channel are flagged Bound and the local
+// alias is echoed back. Only what the upstream currently offers is returned —
+// bindings the upstream dropped stay untouched and simply don't appear (vivid
+// parity: pulling never unlinks, delists or deletes local models).
 func (s *ChannelService) FetchModels(ctx context.Context, d FetchModelsDto) ([]upstream.RemoteModel, error) {
 	base, key, err := s.resolveCreds(ctx, d.ID, d.BaseURL, d.APIKey)
 	if err != nil {
@@ -662,62 +689,21 @@ func (s *ChannelService) FetchModels(ctx context.Context, d FetchModelsDto) ([]u
 		if upstreamID == "" {
 			upstreamID = b.ModelID // legacy rows
 		}
-		if catalog.listed[upstreamID] {
-			for i := range items {
-				if items[i].ID != upstreamID {
-					continue
-				}
-				items[i].Bound = true
-				if b.ModelID != upstreamID && items[i].Alias == "" {
-					items[i].Alias = b.ModelID
-				}
-				break
+		if !catalog.listed[upstreamID] {
+			continue
+		}
+		for i := range items {
+			if items[i].ID != upstreamID {
+				continue
 			}
-			continue
+			items[i].Bound = true
+			if b.ModelID != upstreamID && items[i].Alias == "" {
+				items[i].Alias = b.ModelID
+			}
+			break
 		}
-		// Bound locally but no longer offered upstream: keep it visible so the
-		// admin can confirm unlinking instead of silently losing the binding.
-		m, gerr := s.models.GetAny(ctx, b.ModelID)
-		if gerr != nil || m == nil {
-			continue
-		}
-		items = append(items, missingRemoteModel(m, upstreamID))
 	}
 	return items, nil
-}
-
-// missingRemoteModel 已绑定但上游已移除的本地模型 → 同步弹窗待清理项。
-// ID 取上游标识（解绑/清理的定位键），Alias 回填本地上架名便于展示（同 vivid
-// missingModelSpec）。
-func missingRemoteModel(m *model.ModelConfig, upstreamID string) upstream.RemoteModel {
-	item := upstream.RemoteModel{
-		ID:              upstreamID,
-		Kind:            m.Type,
-		Qualities:       repo.JSONStrings(m.Resolutions),
-		RefImages:       int64(m.MaxReferenceImages),
-		RefVideos:       int64(m.MaxReferenceVideos),
-		RefAudios:       int64(m.MaxReferenceAudios),
-		RefVideoSeconds: int64(m.MaxRefVideoSeconds),
-		RefAudioSeconds: int64(m.MaxRefAudioSeconds),
-		Bound:           true,
-		Missing:         true,
-	}
-	if m.ID != upstreamID {
-		item.Alias = m.ID
-	}
-	if m.Type == "video" {
-		if durs := repo.JSONStrings(m.Durations); len(durs) > 0 {
-			opts := make([]int64, 0, len(durs))
-			for _, d := range durs {
-				opts = append(opts, int64(parseDurationSeconds(d)))
-			}
-			item.Duration = &upstream.RemoteDuration{Mode: "options", Options: opts}
-		} else if m.DurationMin > 0 || m.DurationMax > 0 {
-			lo, hi := int64(m.DurationMin), int64(m.DurationMax)
-			item.Duration = &upstream.RemoteDuration{Mode: "range", Min: &lo, Max: &hi}
-		}
-	}
-	return item
 }
 
 // PurgeOrphanModels sweeps model_configs rows left over from the provider era:
@@ -776,34 +762,31 @@ func (s *ChannelService) resolveCreds(ctx context.Context, id, base, key string)
 	return base, strings.TrimSpace(key), nil
 }
 
-// ImportResult tallies what one import pass did: models created / spec-updated
-// and bindings removed because the upstream dropped the model.
+// ImportResult tallies what one import pass did: models created / spec-updated.
 type ImportResult struct {
 	Created int
 	Updated int
-	Removed int
 }
 
 // ImportModels creates/updates local model rows for the ticked specs and binds
 // them to the channel. The preview can be stale, so the upstream catalog is
 // re-read first and the imported spec always comes from that fresh snapshot
-// (the client only chooses upstream ids and local aliases). Missing bindings
-// are unlinked but never delete local models/specs/prices (vivid parity).
-func (s *ChannelService) ImportModels(ctx context.Context, channelID string, specs []ChannelModelSpec, removeMissing []string) (ImportResult, error) {
+// (the client only chooses upstream ids and local aliases). Importing only
+// adds or updates — existing local models are never unlinked, delisted or
+// deleted, so re-pulling a shrunk upstream catalog is a no-op (vivid parity).
+func (s *ChannelService) ImportModels(ctx context.Context, channelID string, specs []ChannelModelSpec) (ImportResult, error) {
 	var res ImportResult
 	ch, err := s.channels.Get(ctx, channelID)
 	if err != nil {
 		return res, err
 	}
+	if len(specs) == 0 {
+		return res, errors.New("请选择要导入的模型")
+	}
 	if len(specs) > 50 {
 		return res, errors.New("单次最多导入 50 个模型")
 	}
-	removeMissing, err = normalizeRemoveMissing(removeMissing)
-	if err != nil {
-		return res, err
-	}
 	selected := make([]ChannelModelSpec, 0, len(specs))
-	selectedUpstream := make(map[string]bool, len(specs))
 	seenAliases := make(map[string]string, len(specs)) // localID → 上游 id
 	for _, spec := range specs {
 		if verr := validateSpecBasics(&spec); verr != nil {
@@ -828,7 +811,6 @@ func (s *ChannelService) ImportModels(ctx context.Context, channelID string, spe
 			return res, fmt.Errorf("别名 %s 被多个上游模型复用", localID)
 		}
 		seenAliases[localID] = upID
-		selectedUpstream[upID] = true
 		spec.Alias = alias
 		selected = append(selected, spec)
 	}
@@ -841,12 +823,6 @@ func (s *ChannelService) ImportModels(ctx context.Context, channelID string, spe
 	if err != nil {
 		return res, err
 	}
-	removeMissing = slices.DeleteFunc(removeMissing, func(upstreamID string) bool {
-		return selectedUpstream[upstreamID]
-	})
-	removeMissing = slices.DeleteFunc(removeMissing, func(upstreamID string) bool {
-		return catalog.listed[upstreamID]
-	})
 	byUpstream := make(map[string]ChannelModelSpec, len(catalog.specs))
 	for _, spec := range catalog.specs {
 		byUpstream[spec.ID] = spec
@@ -875,13 +851,6 @@ func (s *ChannelService) ImportModels(ctx context.Context, channelID string, spe
 			return lerr
 		}
 		res.Created, res.Updated = created, updated
-		for _, upstreamID := range removeMissing {
-			n, derr := chRepo.UnbindByUpstream(ctx, channelID, upstreamID)
-			if derr != nil {
-				return fmt.Errorf("channel: unlink model %s failed: %w", upstreamID, derr)
-			}
-			res.Removed += int(n)
-		}
 		return nil
 	})
 	return res, err
@@ -913,6 +882,9 @@ func linkModelSpecs(ctx context.Context, chRepo *repo.ChannelRepository, modelRe
 					spec.Qualities = tiers
 				}
 			}
+			// 同名模型按渠道能力拼装：档位取并集、参考上限取更大值，已有档位
+			// 不会被后续渠道删掉（vivid mergeModelSpec 语义）。
+			spec = mergeSpecWithExisting(local, spec)
 		}
 		switch {
 		case local == nil:
@@ -949,48 +921,134 @@ func linkModelSpecs(ctx context.Context, chRepo *repo.ChannelRepository, modelRe
 	return created, updated, nil
 }
 
-// normalizeRemoveMissing 清理列表去空去重 + 长度校验；空数组 = 本次不清理。
-func normalizeRemoveMissing(in []string) ([]string, error) {
-	if len(in) > 200 {
-		return nil, errors.New("单次最多清理 200 个模型")
+// mergeSpecWithExisting unions capabilities across channels sharing one local
+// model code (vivid mergeModelSpec parity): quality tiers union with existing
+// first, reference caps take the larger value, and duration merging only
+// happens when both sides use the same mode — incompatible modes keep the
+// existing configuration instead of guessing.
+func mergeSpecWithExisting(local *model.ModelConfig, spec ChannelModelSpec) ChannelModelSpec {
+	spec.Qualities = mergeStrings(repo.JSONStrings(local.Resolutions), spec.Qualities)
+	spec.RefImages = maxInt64(int64(local.MaxReferenceImages), spec.RefImages)
+	spec.RefVideos = maxInt64(int64(local.MaxReferenceVideos), spec.RefVideos)
+	spec.RefAudios = maxInt64(int64(local.MaxReferenceAudios), spec.RefAudios)
+	spec.RefVideoSeconds = maxInt64(int64(local.MaxRefVideoSeconds), spec.RefVideoSeconds)
+	spec.RefAudioSeconds = maxInt64(int64(local.MaxRefAudioSeconds), spec.RefAudioSeconds)
+	if spec.Kind != "video" {
+		return spec
 	}
-	seen := make(map[string]bool, len(in))
-	out := make([]string, 0, len(in))
-	for _, raw := range in {
-		id := strings.TrimSpace(raw)
-		if id == "" {
-			continue
+	existingDur := existingDuration(local)
+	if existingDur == nil || spec.Duration == nil {
+		// 一侧没有时长配置：以有的一方为准；都有/都没有则维持传入值。
+		if spec.Duration == nil {
+			spec.Duration = existingDur
 		}
-		if len(id) > 64 {
-			return nil, errors.New("上游模型标识需为 1-64 字符")
-		}
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		out = append(out, id)
+		return spec
 	}
-	return out, nil
+	if existingDur.Mode != spec.Duration.Mode {
+		// 模式冲突保留本地已有配置，不猜测换算。
+		spec.Duration = existingDur
+		return spec
+	}
+	switch existingDur.Mode {
+	case "options":
+		spec.Duration = &upstream.RemoteDuration{Mode: "options", Options: mergeInt64s(existingDur.Options, spec.Duration.Options)}
+	case "range":
+		spec.Duration = &upstream.RemoteDuration{
+			Mode: "range",
+			Min:  minInt64Ptr(existingDur.Min, spec.Duration.Min),
+			Max:  maxInt64Ptr(existingDur.Max, spec.Duration.Max),
+		}
+	}
+	return spec
+}
+
+// existingDuration derives the stored video duration spec from the local row:
+// non-empty durations = options mode, positive min/max = range mode.
+func existingDuration(local *model.ModelConfig) *upstream.RemoteDuration {
+	if durs := repo.JSONStrings(local.Durations); len(durs) > 0 {
+		opts := make([]int64, 0, len(durs))
+		for _, d := range durs {
+			if sec := parseDurationSeconds(d); sec > 0 {
+				opts = append(opts, int64(sec))
+			}
+		}
+		if len(opts) > 0 {
+			return &upstream.RemoteDuration{Mode: "options", Options: opts}
+		}
+	}
+	if local.DurationMin > 0 || local.DurationMax > 0 {
+		lo, hi := int64(local.DurationMin), int64(local.DurationMax)
+		return &upstream.RemoteDuration{Mode: "range", Min: &lo, Max: &hi}
+	}
+	return nil
+}
+
+// mergeStrings unions two ordered lists, existing entries first.
+func mergeStrings(existing, incoming []string) []string {
+	out := slices.Clone(existing)
+	seen := make(map[string]bool, len(out))
+	for _, v := range out {
+		seen[v] = true
+	}
+	for _, v := range incoming {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// mergeInt64s unions duration options and sorts ascending (vivid parity).
+func mergeInt64s(existing, incoming []int64) []int64 {
+	out := slices.Clone(existing)
+	seen := make(map[int64]bool, len(out))
+	for _, v := range out {
+		seen[v] = true
+	}
+	for _, v := range incoming {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// maxInt64 is the int64 builtin-max stand-in: the package-level max in v1.go
+// shadows the builtin for int only.
+func maxInt64(a, b int64) int64 {
+	if a >= b {
+		return a
+	}
+	return b
+}
+
+func minInt64Ptr(a, b *int64) *int64 {
+	if a == nil {
+		return b
+	}
+	if b == nil || *a <= *b {
+		return a
+	}
+	return b
+}
+
+func maxInt64Ptr(a, b *int64) *int64 {
+	if a == nil {
+		return b
+	}
+	if b == nil || *a >= *b {
+		return a
+	}
+	return b
 }
 
 // ImportSummary renders the post-import result line (vivid parity):
-// "新增 N 个模型、更新 M 个模型、移除 K 个上游已移除模型"，
-// all-unchanged → "所有模型均已是最新版本".
+// "新增 N 个模型、更新 M 个模型", all-unchanged → "所有模型均已是最新版本".
 func ImportSummary(res ImportResult) string {
-	parts := make([]string, 0, 3)
-	if res.Created > 0 {
-		parts = append(parts, fmt.Sprintf("新增 %d 个模型", res.Created))
-	}
-	if res.Updated > 0 {
-		parts = append(parts, fmt.Sprintf("更新 %d 个模型", res.Updated))
-	}
-	if res.Removed > 0 {
-		parts = append(parts, fmt.Sprintf("移除 %d 个上游已移除模型", res.Removed))
-	}
-	if len(parts) == 0 {
-		return "所有模型均已是最新版本"
-	}
-	return strings.Join(parts, "、")
+	return importSummary(res.Created, res.Updated)
 }
 
 // modelSpecUnchanged reports whether the stored row already matches the

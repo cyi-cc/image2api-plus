@@ -69,9 +69,9 @@ function durText(m) {
 const generateParams = [
   ['model', 'string', '必填', '模型名(别名优先),见上表 /v1/models 的 id'],
   ['prompt', 'string', '必填', '文本描述'],
-  ['quality', 'string', '可选', '清晰度档位,取该模型 qualities 之一(图像如 1K/2K/4K,视频如 720p/1080p);不传 = 该模型最低档'],
-  ['ratio', 'string', '可选', '宽高比,如 "16:9";不传 = 类型默认'],
-  ['duration', 'int64', '可选', '视频时长(秒);range/options 模型必填,图片忽略'],
+  ['quality', 'string', '必填', '清晰度档位,取该模型 qualities 之一(图像如 1K/2K/4K,视频如 720p/1080p),不做默认填充'],
+  ['ratio', 'string', '必填', '宽高比;图像支持 1:1、3:2、2:3、3:4、4:3、16:9、9:16、21:9,视频仅 16:9(横屏)或 9:16(竖屏)'],
+  ['duration', 'int64', '条件必填', '视频必填(秒),必须命中该模型时长规格(range 区间或 options 档);图片忽略'],
   ['refs', 'array<string>', '可选', '参考素材 key 数组:先 POST /v1/uploads 拿预签名直传,PUT 上传后把返回的 key 放这里。30 分钟内有效,张数上限见模型表'],
   ['jobId', 'string', '可选', '重连模式:流意外断开后只带 jobId 原样重发,不创建新任务、不重复扣费;已完成直接回终态帧'],
 ]

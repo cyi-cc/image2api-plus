@@ -124,20 +124,14 @@ func (h *ChannelAdminHandler) SyncModels(c *gin.Context) {
 // model rows on first import).
 func (h *ChannelAdminHandler) ImportModels(c *gin.Context) {
 	var body struct {
-		ID                 string                     `json:"id"`
-		Models             []service.ChannelModelSpec `json:"models"`
-		RemoveMissing      []string                   `json:"remove_missing"`
-		RemoveMissingCamel []string                   `json:"removeMissing"` // vivid 同款字段名,兼容
+		ID     string                     `json:"id"`
+		Models []service.ChannelModelSpec `json:"models"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil || strings.TrimSpace(body.ID) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"detail": "channel id required"})
 		return
 	}
-	removeMissing := body.RemoveMissing
-	if len(removeMissing) == 0 {
-		removeMissing = body.RemoveMissingCamel
-	}
-	res, err := h.channels.ImportModels(c.Request.Context(), body.ID, body.Models, removeMissing)
+	res, err := h.channels.ImportModels(c.Request.Context(), body.ID, body.Models)
 	if err != nil {
 		writeUpstreamErr(c, err)
 		return

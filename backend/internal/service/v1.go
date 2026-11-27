@@ -926,9 +926,21 @@ func (s *V1Service) CreateJob(ctx context.Context, principal *APIPrincipal, in V
 	if res := repo.JSONStrings(modelItem.Resolutions); len(res) > 0 && !strSliceContains(res, quality) {
 		return nil, fmt.Errorf("%w: quality %q not in %v", ErrUnsupportedParams, quality, res)
 	}
+	// ratio：图像/视频必填，按类型白名单校验（视频仅 16:9 / 9:16）——全局
+	// 固定，不随单个模型配置（vivid 84ee3e4 语义）；文本忽略该参数。
 	ratio := ""
 	if in.Ratio != nil {
-		ratio = snapRatio(strings.TrimSpace(strings.ReplaceAll(*in.Ratio, "x", ":")), repo.JSONStrings(modelItem.Ratios))
+		ratio = strings.TrimSpace(strings.ReplaceAll(*in.Ratio, "x", ":"))
+	}
+	if supported := aspectRatiosForKind(kind); len(supported) > 0 {
+		if ratio == "" {
+			return nil, fmt.Errorf("%w: ratio required", ErrUnsupportedParams)
+		}
+		if !strSliceContains(supported, ratio) {
+			return nil, fmt.Errorf("%w: ratio must be one of %s", ErrUnsupportedParams, strings.Join(supported, "/"))
+		}
+	} else {
+		ratio = ""
 	}
 	var durSecs int64
 	duration := ""
@@ -1770,6 +1782,19 @@ func parseImageSize(size, aspectRatio, resolution string) (string, string) {
 }
 
 // snapRatio returns the entry in supported closest in value to ar ("W:H").
+// aspectRatiosForKind 生成类型 → 比例白名单：全局固定，不随单个模型配置
+// (vivid aspectRatiosForModel parity)。
+func aspectRatiosForKind(kind string) []string {
+	switch kind {
+	case "image":
+		return []string{"1:1", "3:2", "2:3", "3:4", "4:3", "16:9", "9:16", "21:9"}
+	case "video":
+		return []string{"16:9", "9:16"}
+	default:
+		return []string{}
+	}
+}
+
 func snapRatio(ar string, supported []string) string {
 	parse := func(s string) (float64, bool) {
 		var w, h int
