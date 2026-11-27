@@ -406,7 +406,7 @@ onUnmounted(() => clearInterval(timer))
 
 .strip { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
 .chip { display: flex; align-items: center; gap: 12px; padding: 14px 16px; background: var(--surface-solid); border: 1px solid rgb(24 24 27 / 0.07); border-radius: 16px; }
-.chip-ic { width: 38px; height: 38px; border-radius: 12px; display: grid; place-items: center; background: #f4f4f5; color: #18181b; flex-shrink: 0; }
+.chip-ic { width: 38px; height: 38px; border-radius: 12px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent-fg); flex-shrink: 0; }
 .chip-num { font-size: 20px; font-weight: 800; letter-spacing: -0.03em; color: var(--fg); font-variant-numeric: tabular-nums; line-height: 1.1; }
 .chip-num small { font-size: 13px; font-weight: 600; color: var(--fg-3); }
 .chip-label { margin-top: 3px; font-size: 11.5px; color: var(--fg-3); }
@@ -417,11 +417,11 @@ onUnmounted(() => clearInterval(timer))
 .legend { display: flex; align-items: center; gap: 14px; font-size: 11.5px; color: var(--fg-3); }
 .legend span { display: flex; align-items: center; gap: 5px; }
 .sw { width: 9px; height: 9px; border-radius: 3px; display: inline-block; }
-.sw--ink { background: #18181b; } .sw--soft { background: #d4d4d8; }
+.sw--ink { background: var(--accent); } .sw--soft { background: #d4d4d8; }
 .trend { padding: 18px 20px 16px; display: flex; flex-direction: column; height: calc(100% - 44px); min-height: 220px; }
 .trend-bars { flex: 1; display: flex; align-items: flex-end; gap: 4px; min-height: 150px; }
 .tb { position: relative; flex: 1; display: flex; flex-direction: column; justify-content: flex-end; border-radius: 4px 4px 0 0; overflow: visible; }
-.tb-i { background: #18181b; border-radius: 3px 3px 0 0; } .tb-v { background: #d4d4d8; }
+.tb-i { background: var(--accent); border-radius: 3px 3px 0 0; } .tb-v { background: #d4d4d8; }
 .tb-0 { flex: 1; background: #f1f1f3; border-radius: 3px 3px 0 0; }
 .tb:hover .tb-i { background: #3f3f46; }
 .tip { display: none; position: absolute; top: -34px; left: 50%; transform: translateX(-50%); white-space: nowrap; z-index: 5; background: #18181b; color: #fff; font-size: 10.5px; padding: 4px 8px; border-radius: 6px; font-variant-numeric: tabular-nums; }
@@ -455,7 +455,7 @@ onUnmounted(() => clearInterval(timer))
 .bar-right em { font-style: normal; font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
 .bar-right b { font-size: 13px; font-weight: 800; font-variant-numeric: tabular-nums; }
 .bar { height: 6px; border-radius: 999px; background: #f1f1f3; overflow: hidden; }
-.bar i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #18181b, #52525b); }
+.bar i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), #a78bfa); }
 
 .fail { display: flex; align-items: flex-start; gap: 10px; }
 .fail .dot { margin-top: 6px; }

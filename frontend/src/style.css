@@ -32,8 +32,8 @@ video {
   --ink-soft: rgb(24 21 36 / 0.09);
   --shadow-ink: rgb(24 24 27 / 0.12);
   /* aurora accent crayons — primary violet + soft pastel companions */
-  --m-orange: #18181b;
-  --m-orange-2: #52525b;
+  --m-orange: #7c3aed;
+  --m-orange-2: #6d28d9;
   --m-yellow: #f4f4f5;
   --m-pink: #f4f4f5;
   --m-blue: #f4f4f5;
@@ -48,6 +48,14 @@ video {
   --glass-shadow: 0 8px 28px rgb(24 24 27 / 0.07), 0 2px 8px rgb(24 21 36 / 0.04);
   --glass-shadow-lg: 0 16px 44px rgb(24 24 27 / 0.12), 0 4px 12px rgb(24 21 36 / 0.05);
   --accent-glow: rgb(24 24 27 / 0.25);
+  /* brand accent — violet. Drives primary buttons, selected states, focus
+     rings, links and active nav across the app. */
+  --accent: #7c3aed;
+  --accent-strong: #6d28d9;
+  --accent-soft: rgb(124 58 237 / 0.09);
+  --accent-softer: rgb(124 58 237 / 0.05);
+  --accent-ring: rgb(124 58 237 / 0.16);
+  --accent-fg: #6d28d9;
 }
 
 html { scrollbar-gutter: stable; }
@@ -66,8 +74,8 @@ html.dark {
   --ink: rgb(255 255 255 / 0.14);
   --ink-soft: rgb(255 255 255 / 0.09);
   --shadow-ink: rgb(0 0 0 / 0.4);
-  --m-orange: #27272a;
-  --m-orange-2: #52525b;
+  --m-orange: #8b5cf6;
+  --m-orange-2: #a78bfa;
   --m-yellow: #71717a;
   --m-pink: #f0a6d8;
   --m-blue: #6cd0f2;
@@ -80,6 +88,12 @@ html.dark {
   --glass-shadow: 0 8px 28px rgb(0 0 0 / 0.35), 0 2px 8px rgb(0 0 0 / 0.2);
   --glass-shadow-lg: 0 18px 50px rgb(0 0 0 / 0.5), 0 4px 14px rgb(0 0 0 / 0.3);
   --accent-glow: rgb(24 24 27 / 0.45);
+  --accent: #8b5cf6;
+  --accent-strong: #a78bfa;
+  --accent-soft: rgb(139 92 246 / 0.14);
+  --accent-softer: rgb(139 92 246 / 0.08);
+  --accent-ring: rgb(139 92 246 / 0.25);
+  --accent-fg: #a78bfa;
 }
 
 /* Smooth the flip so toggling doesn't hard-cut. */
@@ -320,7 +334,7 @@ body {
   /* Aurora ambient gradient + grain (used by PublicLayout via .ambient-bg) */
 }
 
-::selection { background: rgb(24 24 27 / 0.32); color: inherit; }
+::selection { background: rgb(124 58 237 / 0.22); color: inherit; }
 html:not(.dark) ::selection { color: #181524; }
 
 /* Tailwind v4 / preflight leaves <button> on the default arrow cursor, so
@@ -364,11 +378,11 @@ button:not(:disabled), [role="button"]:not([aria-disabled="true"]) { cursor: poi
 .theme-text .card table tbody tr:hover { background-color: #f7f7f8; }
 .theme-text .card table tbody tr:last-child { border-bottom: 0; }
 /* 多选表格的选中行高亮（行加 .row-on） */
-.theme-text .card table tbody tr.row-on { background-color: rgb(24 24 27 / 0.035); }
+.theme-text .card table tbody tr.row-on { background-color: var(--accent-softer); }
 .theme-text .card table tbody tr.row-on:hover { background-color: #f0f0f2; }
 /* 表体单元格基线：统一 13px 字号 + 次要色，数字/名称列各自覆盖 */
 .theme-text .card table tbody td { color: var(--fg-2); font-size: 13px; }
-.theme-text .card table tbody tr.row-on td:first-child { box-shadow: inset 2px 0 0 #18181b; }
+.theme-text .card table tbody tr.row-on td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
 
 /* ── 空占位：图标块 + 文案，全站表格/卡片共用 ── */
 .empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.75rem; padding: 4.5rem 1.5rem; color: var(--fg-3); text-align: center; }
@@ -404,9 +418,9 @@ button:not(:disabled), [role="button"]:not([aria-disabled="true"]) { cursor: poi
 
 /* ===== 画图页选项胶囊的选中态（比例/画质/时长/张数）：墨黑底白字，一眼能看出选中 ===== */
 .chip-on {
-  background: #18181b !important;
+  background: var(--accent) !important;
   color: #fff !important;
-  box-shadow: 0 4px 12px -4px rgb(24 24 27 / 0.45);
+  box-shadow: 0 4px 12px -4px rgb(124 58 237 / 0.5);
 }
 
 /* 生图 / 生视频 切换：容器稍深，选中项白底加描边与阴影 */
@@ -437,7 +451,7 @@ button:not(:disabled), [role="button"]:not([aria-disabled="true"]) { cursor: poi
   transition: color .15s ease, border-color .15s ease, box-shadow .15s ease;
 }
 .refresh-btn svg { transition: transform .5s cubic-bezier(.22,.61,.36,1); }
-.refresh-btn:hover { color: var(--fg); border-color: rgb(24 24 27 / 0.3); box-shadow: 0 8px 20px -8px rgb(24 24 27 / 0.25); }
+.refresh-btn:hover { color: var(--accent-fg); border-color: rgb(124 58 237 / 0.4); box-shadow: 0 8px 20px -8px rgb(124 58 237 / 0.3); }
 .refresh-btn:hover svg { transform: rotate(180deg); }
 .refresh-btn:active svg { transform: rotate(360deg); transition-duration: .25s; }
 .page-bar { display: flex; justify-content: flex-end; }
@@ -471,12 +485,12 @@ button:not(:disabled), [role="button"]:not([aria-disabled="true"]) { cursor: poi
     @apply inline-flex items-center justify-center gap-1.5 rounded-lg text-sm font-bold
            disabled:opacity-50 disabled:cursor-not-allowed px-3.5 py-2;
     color: #fff;
-    background: #18181b;
-    border: 1px solid #18181b;
-    box-shadow: 0 6px 16px -6px rgb(9 9 11 / 0.45);
+    background: var(--accent);
+    border: 1px solid var(--accent);
+    box-shadow: 0 6px 16px -6px rgb(124 58 237 / 0.5);
     transition: transform 0.13s ease, box-shadow 0.13s ease, background 0.13s ease;
   }
-  .btn-primary:hover:not(:disabled) { background: #27272a; box-shadow: 0 10px 22px -8px rgb(9 9 11 / 0.5); }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-strong); box-shadow: 0 10px 22px -8px rgb(124 58 237 / 0.55); }
   .btn-primary:active:not(:disabled) { transform: scale(0.97); box-shadow: none; }
   /* 禁用态：浅灰填充（vivid 同款），不再是变淡的黑块 */
   .btn-primary:disabled { background: var(--surface-2); color: var(--fg-3); border-color: transparent; box-shadow: none; opacity: 1; }
@@ -490,7 +504,8 @@ button:not(:disabled), [role="button"]:not([aria-disabled="true"]) { cursor: poi
   }
   .btn-soft:hover:not(:disabled) {
     background: #fafafa;
-    border-color: rgb(24 24 27 / 0.3);
+    border-color: rgb(124 58 237 / 0.45);
+    color: var(--accent-fg);
   }
   .btn-soft:active:not(:disabled) { transform: scale(0.97); }
   .btn-ghost {
@@ -507,7 +522,7 @@ button:not(:disabled), [role="button"]:not([aria-disabled="true"]) { cursor: poi
 
   /* text link / quiet action */
   .link { @apply transition-colors cursor-pointer; color: var(--fg-3); }
-  .link:hover { color: var(--m-orange); }
+  .link:hover { color: var(--accent-fg); }
 
   /* form controls — glass field, violet glow ring on focus */
   .field {
@@ -520,8 +535,8 @@ button:not(:disabled), [role="button"]:not([aria-disabled="true"]) { cursor: poi
   }
   .field:hover { border-color: rgb(24 24 27 / 0.22); }
   .field:focus, .field:focus-visible {
-    border-color: #18181b;
-    box-shadow: 0 0 0 3px rgb(24 24 27 / 0.08);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-ring);
   }
   html.dark .field:focus, html.dark .field:focus-visible {
     border-color: rgb(24 24 27 / 0.7);

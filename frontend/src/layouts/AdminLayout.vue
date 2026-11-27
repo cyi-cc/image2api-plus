@@ -132,8 +132,8 @@ watch(() => route.path, () => {
 }
 .admin-link:hover { background: rgb(24 24 27 / 0.05); color: var(--fg); }
 .admin-link.active {
-  color: #18181b;
-  background: rgb(24 24 27 / 0.07);
+  color: var(--accent-fg);
+  background: var(--accent-soft);
   font-weight: 800;
 }
 .admin-link.active > :deep(svg) { opacity: 1; }
@@ -150,7 +150,7 @@ watch(() => route.path, () => {
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 .admin-sublink:hover { background: rgb(24 24 27 / 0.05); color: var(--fg); }
-.admin-sublink.active { color: #18181b; background: rgb(24 24 27 / 0.07); font-weight: 800; }
+.admin-sublink.active { color: var(--accent-fg); background: var(--accent-soft); font-weight: 800; }
 
 .fade-enter-active, .fade-leave-active { transition: opacity 0.12s ease; }
 .fade-enter-from { opacity: 0; }

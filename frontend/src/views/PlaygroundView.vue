@@ -920,7 +920,7 @@ onUnmounted(() => {
         </label>
         <button type="button" role="switch" :aria-checked="deai" @click="deai = !deai"
                 class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors"
-                :class="deai ? 'bg-slate-900' : 'bg-slate-200'">
+                :class="deai ? 'chip-on' : 'bg-slate-200'">
           <span class="inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform"
                 :class="deai ? 'translate-x-[18px]' : 'translate-x-0.5'"></span>
         </button>
